@@ -184,6 +184,25 @@ def am_start(*args: str) -> None:
         raise PhoneError(out.strip()[:300])
 
 
+LAUNCH = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+
+
+def launch(package: str) -> None:
+    """Open an app's start screen. Through adb when it's connected: Termux's own `am` can't see
+    every app (Android hides other apps from it), but the adb shell can."""
+    try:
+        Adb.serial()
+    except PhoneError:  # no wireless debugging: Termux's am is all there is
+        return am_start(*LAUNCH, "-f", "0x10200000", "-p", package)
+    found = Adb.shell("cmd", "package", "resolve-activity", "--brief", *LAUNCH, package, timeout=15)
+    component = found.strip().splitlines()[-1] if found.strip() else ""
+    if not re.fullmatch(r"[\w.]+/[\w.$]+", component):
+        raise PhoneError(f"{package} has no start screen to open. Check the name with the apps tool.")
+    out = Adb.shell("am", "start", "-n", component, "-f", "0x10200000", timeout=15)
+    if "Error" in out:
+        raise PhoneError(out.strip()[:300])
+
+
 @cache
 def duet_package() -> str | None:
     """Claude Duet: the one Anthropic app that isn't the regular Claude app."""

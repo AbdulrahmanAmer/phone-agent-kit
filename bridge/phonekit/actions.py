@@ -355,8 +355,7 @@ _PKG = r"[A-Za-z][\w]*(\.[A-Za-z][\w]*)+"
 def open_app(package: str) -> str:
     if blocked(package):
         raise PermissionError(f"{package} is on the blocked list (banking, wallet, passwords).")
-    system.am_start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
-                    "-f", "0x10200000", "-p", package)
+    system.launch(package)
     return f"Opened {package}."
 
 

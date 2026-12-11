@@ -79,6 +79,13 @@ if a[:1] == ["exec-out"] and "screencap" in cmd:
     sys.stdout.buffer.write({PNG!r})
 elif a[:1] == ["exec-out"] and "uiautomator" in cmd:
     sys.stdout.write({UI!r} + "UI hierchary dumped to: /dev/tty")
+elif "resolve-activity" in cmd:
+    pkg = cmd.split()[-1]
+    print("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false")
+    print({{"org.telegram.messenger": "org.telegram.messenger/org.telegram.ui.LaunchActivity",
+           "com.android.chrome": "com.android.chrome/com.google.android.apps.chrome.Main"}}.get(pkg, "No activity found"))
+elif cmd.startswith("am start"):
+    print("Starting: Intent {{ cmp=" + cmd.split()[3] + " }}")
 elif "dumpsys window" in cmd:
     front = open(os.environ["FAKE_T"] + "/front").read().strip()
     print("  mCurrentFocus=Window{{4f2a u0 " + front + "/" + front + ".Main}}")
@@ -239,6 +246,24 @@ class Controls(Base):
         last = audit.tail(1)[0]
         self.assertEqual(last["args"], {"number": "<number ending 67>", "draft": "<9 characters>", "app": "whatsapp"})
         self.assertNotIn("1001234567", (ROOTFS / "root/phone/.phone/actions.txt").read_text())
+
+    def test_open_app_goes_through_adb(self) -> None:
+        """Termux's own am can't resolve other apps' start screens on newer Android; the adb shell can."""
+        r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
+        self.assertEqual((r.code, r.text), (0, "Opened org.telegram.messenger."))
+        self.assertIn("am start -n org.telegram.messenger/org.telegram.ui.LaunchActivity", calls())
+        self.assertNotIn("\nam start", calls())  # not Termux's own am
+        r = core.call("local", "open_app", {"package": "com.example.nothing"})
+        self.assertIn("no start screen", r.text)
+
+    def test_open_app_without_adb_uses_termux_am(self) -> None:
+        adb_devices()
+        self.addCleanup(adb_devices, "127.0.0.1:37011\tdevice")
+        with mock.patch.object(system.Adb, "_candidates", return_value=iter(())):
+            system.Adb._serial = None
+            r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
+        self.assertEqual(r.code, 0, r.text)
+        self.assertIn("am start -a android.intent.action.MAIN", calls())
 
     def test_blocked_apps(self) -> None:
         self.assertIn("blocked list", core.call("local", "open_app", {"package": "com.mybank.app"}).text)
