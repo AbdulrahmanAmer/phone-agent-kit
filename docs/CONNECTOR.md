@@ -64,7 +64,7 @@ long as the cloudflared process lives:
   change it. cloudflared reconnects by itself and keeps retrying forever; Claude's calls fail only
   while the phone is offline.
 - The watchdog checks once a minute. It restarts the bridge if it died (the address stays), never
-  stops cloudflared over errors, and sends a notice (with no address in it) when the public address
+  stops a quick tunnel's cloudflared over errors, and sends a notice (with no address in it) when the public address
   has been dead for 5 minutes, and again when it's back.
 - `phone-bridge boot on` starts everything about 30 s after the phone starts (needs the
   Termux:Boot app, opened once). The wake lock keeps Termux running with the screen off.
@@ -93,6 +93,10 @@ the domain's other records, like its websites, aren't touched, and the setup sto
 hostname already has a record.
 
 There are two ways to set it up. Both use HTTP/2, the watchdog and boot start the same way.
+Because the address stays the same, the watchdog also restarts cloudflared when it keeps running
+but has had no connection to Cloudflare for 2 minutes in a row (it asks cloudflared's own status
+page on `127.0.0.1:20241`, set by `metrics_port`). On a network that cuts long connections, that
+brings Claude's calls back within about 2 minutes instead of leaving them failing with 530.
 
 **Made in the dashboard (no sign-in on the phone).** Use this if `cloudflared tunnel login`
 times out or never downloads its file.

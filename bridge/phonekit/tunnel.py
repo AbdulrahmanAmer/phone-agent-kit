@@ -13,6 +13,8 @@ import re
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from contextlib import suppress
 from pathlib import Path
 
@@ -26,11 +28,33 @@ REGISTERED = "Registered tunnel connection"  # cloudflared logs this once Cloudf
 
 
 def running() -> int | None:
+    """cloudflared's pid, or None. A dead process the watchdog started (a zombie until reaped) or a
+    reused pid doesn't count: either would hide a dead tunnel from the watchdog for good."""
     try:
         pid = int(PID.read_text())
-        os.kill(pid, 0)
-        return pid
-    except (FileNotFoundError, ValueError, ProcessLookupError):
+        with suppress(ChildProcessError):  # not our child: whoever started it reaps it
+            os.waitpid(pid, os.WNOHANG)
+        proc = Path(f"/proc/{pid}")
+        state = proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()[0]
+        return pid if state != "Z" and b"cloudflared" in proc.joinpath("cmdline").read_bytes() else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def ready() -> int | None:
+    """Live connections from this phone to Cloudflare, from cloudflared's own /ready page; None if it
+    can't say. 0 means the process runs but Claude's calls can't get through."""
+    url = f"http://127.0.0.1:{settings()['server']['metrics_port']}/ready"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            body = r.read()
+    except urllib.error.HTTPError as e:  # 503 when there are none: its body still has the count
+        body = e.read()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    try:
+        return int(json.loads(body)["readyConnections"])
+    except (ValueError, KeyError, TypeError):
         return None
 
 
@@ -42,7 +66,8 @@ def start(mode: str, wait: float = 30) -> str:
     stop()
     private_dir(BRIDGE)
     # HTTP/2 over TCP is steadier than QUIC on mobile networks, which drop QUIC's UDP packets.
-    base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"]]
+    base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"],
+            "--metrics", f"127.0.0.1:{cfg['metrics_port']}"]
     match mode:
         case "quick":
             cmd, env = [*base, "--url", f"http://127.0.0.1:{cfg['port']}"], {}
@@ -83,14 +108,6 @@ def _named_cmd(base: list[str], cfg: dict) -> tuple[list[str], dict[str, str]]:
     if cfg["tunnel_name"]:
         return [*base, "run", "--url", f"http://127.0.0.1:{cfg['port']}", cfg["tunnel_name"]], {}
     raise PhoneError("The named tunnel has no token or name. Run again: phone-bridge named phone.YOUR-DOMAIN --token")
-
-
-def connections() -> int:
-    """How many tunnel connections Cloudflare has registered since the tunnel started."""
-    try:
-        return LOG.read_text(errors="replace").count(REGISTERED)
-    except OSError:
-        return 0
 
 
 def stop() -> bool:

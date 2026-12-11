@@ -370,6 +370,15 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
             raise system.PhoneError("running, but its watchdog isn't. Run: phone-bridge start --mcp")
         return f"running with its watchdog, tunnel {'up' if tunnel.running() else 'down'}"
 
+    def edge() -> str:  # what Cloudflare sees, not just a running process
+        if not tunnel.running():
+            return "tunnel off" if not settings()["server"]["mcp"] else "tunnel down (the watchdog restarts it)"
+        if not (n := tunnel.ready()):
+            raise system.PhoneError("no live connection to Cloudflare (the network or the ISP is dropping it; "
+                                    "the watchdog restarts a named tunnel after 2 minutes)" if n == 0 else
+                                    "cloudflared doesn't report its connections. Run: pkg upgrade cloudflared")
+        return f"{n} live connection(s) to Cloudflare"
+
     def public() -> str:  # the way Claude comes in; prints the status only, never the address
         cfg = settings()["server"]
         if not cfg["mcp"] and not tunnel.running():
@@ -381,7 +390,7 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
                                     "it retries by itself. If it stays: phone-bridge retunnel)")
         return "answers 200"
 
-    return [("bridge", bridge), ("public address", public), ("adb", adb), ("adb shell", shell),
+    return [("bridge", bridge), ("cloudflare", edge), ("public address", public), ("adb", adb), ("adb shell", shell),
             ("screen", screen), ("screenshot", screenshot), ("keys", keys), ("screen reading", reading),
             ("tmux terminal", tmux), ("termux-api", termux_api), ("stays awake", awake)]
 
@@ -423,7 +432,7 @@ def _check_connector() -> None:
     if not tunnel.running():
         print("connector, tunnel:         down")
         return
-    print(f"connector, tunnel:         running, {tunnel.connections()} connection(s) to Cloudflare   (want 1 or more)")
+    print(f"connector, tunnel:         running, {tunnel.ready()} live connection(s) to Cloudflare   (want 1 or more)")
     public = base_url()
     print(f"connector, public address: {_probe(public + meta)} / {_probe(public + '/mcp', 'POST')}"
           "   (want 200 / 401; 530 or 1033 = tunnel not live yet, 502 = tunnel can't reach the bridge)")

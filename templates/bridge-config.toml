@@ -11,6 +11,7 @@ tunnel = "quick"       # quick (no account, new address each start), named, or n
 protocol = "http2"     # http2 (steady on mobile data), quic or auto
 tunnel_name = ""       # named tunnel: its name in your Cloudflare account
 public_url = ""        # named tunnel: its https address, e.g. https://phone.example.com
+metrics_port = 20241   # cloudflared's own status page on 127.0.0.1: live connections to Cloudflare
 
 # Claude Code in Ubuntu, through the `phone` command. Claude Code already asks you in
 # Claude Duet before each command it runs, so these are allow by default.

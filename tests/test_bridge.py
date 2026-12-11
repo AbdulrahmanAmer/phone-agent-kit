@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -28,6 +29,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -175,9 +177,29 @@ case "$2" in
   route) [ -f "$FAKE_T/dns_taken" ] && { echo "An A, AAAA, or CNAME record with that host already exists" >&2; exit 1; }
          exit 0 ;;
 esac
+prev=; for a in "$@"; do [ "$prev" = --metrics ] && fake-ready "${a##*:}" & prev=$a; done
 echo "INF |  https://quiet-fox-bright.trycloudflare.com  |" >&2
 [ -n "$FAKE_NO_REGISTER" ] || echo "INF Registered tunnel connection connIndex=0 location=mrs01 protocol=quic" >&2
-exec sleep 300
+sleep 300
+""",
+    # cloudflared's /ready page: the live connections to Cloudflare, from $FAKE_T/ready (default 4)
+    "fake-ready": """#!/usr/bin/env python3
+import http.server, json, os, sys
+
+class Ready(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        f = os.path.join(os.environ["FAKE_T"], "ready")
+        n = int(open(f).read()) if os.path.exists(f) else 4
+        body = json.dumps({"status": 200 if n else 503, "readyConnections": n}).encode()
+        self.send_response(200 if n else 503)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Ready).serve_forever()
 """,
 }
 
@@ -205,12 +227,21 @@ def adb_devices(*lines: str) -> None:
 
 
 def tearDownModule() -> None:
-    subprocess.run(["pkill", "-f", "trycloudflare|sleep 300"], check=False, capture_output=True)
+    subprocess.run(["pkill", "-f", "trycloudflare|sleep 300|fake-ready"], check=False, capture_output=True)
     shutil.rmtree(T, ignore_errors=True)
 
 
 def front(pkg: str) -> None:
     (T / "front").write_text(pkg)
+
+
+def wait_until(ok: Callable[[], bool], seconds: float = 10) -> bool:
+    deadline = time.monotonic() + seconds
+    while not ok():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
 
 
 def calls() -> str:
@@ -925,7 +956,7 @@ class Tunnel(Base):
         url = tunnel.start("quick", wait=10)
         self.assertEqual(url, "https://quiet-fox-bright.trycloudflare.com")
         self.assertEqual(server.base_url(), url)
-        self.assertIn("cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8765", calls())
+        self.assertIn("cloudflared tunnel --no-autoupdate --protocol http2 --metrics 127.0.0.1:20241 --url http://127.0.0.1:8765", calls())
         self.assertTrue(tunnel.stop())
         self.assertIsNone(tunnel.running())
 
@@ -941,7 +972,7 @@ class Tunnel(Base):
             with mock.patch.object(bridge_main, "_probe", return_value="200"), redirect_stdout(buf):
                 bridge_main._check_connector()
             out = buf.getvalue()
-            self.assertIn("1 connection(s) to Cloudflare", out)
+            self.assertIn("4 live connection(s) to Cloudflare", out)
             self.assertIn("public address: 200 / 200", out)
             self.assertNotIn("trycloudflare", out)
         finally:
@@ -1007,6 +1038,35 @@ class Watchdog(Base):
         self.assertIn("new quick tunnel", self.w.tick())
         self.assertNotEqual(tunnel.running(), pid)
 
+    def test_a_tunnel_cut_off_from_cloudflare_is_restarted_when_its_address_stays(self) -> None:
+        tunnel.stop()
+        configure("[server]\ntunnel = \"named\"\npublic_url = \"https://phone.example.com\"\n"
+                  "tunnel_name = \"phone-kit\"\n\n[watch]\nnotify_after = 3\n")
+        tunnel.start("named", wait=10)
+        self.assertTrue(wait_until(lambda: tunnel.ready() == 4), "cloudflared's /ready page answers")
+        pid, self.answers = tunnel.running(), [502, 502]
+        (T / "ready").write_text("0")
+        try:
+            self.assertIn("no connection to Cloudflare (1 in a row)", self.w.tick())
+            self.assertEqual(tunnel.running(), pid, "one round can be a blip")
+            self.assertIn("tunnel restarted", self.w.tick())
+            self.assertNotEqual(tunnel.running(), pid)
+            self.assertIn("The address is the same", self.notices()[-1])
+        finally:
+            (T / "ready").unlink()
+
+    def test_a_dead_cloudflared_started_by_the_watchdog_is_seen_as_dead(self) -> None:
+        """Once the watchdog starts cloudflared it's its child: dead, it lingers as a zombie, which a
+        plain kill(pid, 0) takes for alive, so the tunnel would never be restarted again."""
+        tunnel.stop()
+        self.w.tick()  # starts it, as the watchdog's own child
+        pid = tunnel.running()
+        os.killpg(pid, signal.SIGKILL)
+        time.sleep(0.3)
+        self.assertIsNone(tunnel.running())
+        self.assertIn("The tunnel process had stopped", self.w.tick())
+        self.assertTrue(tunnel.running())
+
     def test_boot_file(self) -> None:
         with mock.patch.object(bridge_main, "BOOT_FILE", T / "boot/phone-bridge"), redirect_stdout(io.StringIO()):
             self.assertEqual(cli(["boot", "on"]), 0)
@@ -1056,7 +1116,7 @@ class NamedTunnel(Base):
         self.assertEqual(server.base_url(), "https://phone.example.com")
         tunnel.start("named")
         try:
-            self.assertIn("--protocol http2 run --url http://127.0.0.1:8765 phone-kit", calls())
+            self.assertIn("--protocol http2 --metrics 127.0.0.1:20241 run --url http://127.0.0.1:8765 phone-kit", calls())
         finally:
             tunnel.stop()
         self.assertEqual(self.named("off")[0], 0)
@@ -1101,7 +1161,7 @@ class TokenTunnel(Base):
         self.assertEqual(server.base_url(), "https://phone.example.com")
         tunnel.start("named")
         try:
-            self.assertIn("--protocol http2 run [token in env", calls())
+            self.assertIn("--protocol http2 --metrics 127.0.0.1:20241 run [token in env", calls())
             for seen in (out, err, calls(), tunnel.LOG.read_text(), config.CONFIG_FILE.read_text()):
                 self.assertNotIn(self.SECRET[:20], seen)
         finally:
