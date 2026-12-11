@@ -133,8 +133,10 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.body()
         return None if raw is None else dict(parse_qsl(raw.decode(errors="replace"), keep_blank_values=True))
 
-    def origin_ok(self) -> bool:
+    def origin_ok(self, path: str) -> bool:
         origin = self.headers.get("Origin")
+        if origin == "null":  # a browser posting the consent form; the pairing code guards that page
+            return path == "/authorize"
         return origin is None or origin in ALLOWED_ORIGINS or origin == base_url()
 
     def oauth_error(self, e: oauth.OAuthError) -> None:
@@ -164,12 +166,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send(405, headers={"Allow": "POST"})
 
     def do_POST(self) -> None:
-        if not self.origin_ok():
-            return self.send(403)
+        path = urlsplit(self.path).path
+        if not self.origin_ok(path):
+            return self.json(403, {"error": "forbidden_origin", "error_description": "Sent from another site."})
         if oauth.FAILURES.blocked(self.ip()):
             return self.json(429, {"error": "slow_down", "error_description": "Too many failed tries."},
                              {"Retry-After": "600"})
-        match urlsplit(self.path).path:
+        match path:
             case "/mcp":
                 self.mcp()
             case "/register":
@@ -220,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
                   {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "
                                               "https://claude.ai https://claude.com http://localhost:* "
                                               "http://127.0.0.1:*; frame-ancestors 'none'",
-                   "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"})
+                   "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin"})
 
     def authorize_page(self, q: dict[str, str]) -> None:
         try:

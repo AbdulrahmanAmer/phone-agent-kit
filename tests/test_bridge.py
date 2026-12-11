@@ -466,8 +466,9 @@ class Connector(Base):
         s, hd, b = self.http("POST", path, json.dumps(body).encode(), headers)
         return s, hd, json.loads(b) if b else None
 
-    def post_form(self, path: str, form: dict):
-        return self.http("POST", path, urlencode(form).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
+    def post_form(self, path: str, form: dict, **h):
+        return self.http("POST", path, urlencode(form).encode(),
+                         {"Content-Type": "application/x-www-form-urlencoded", **h})
 
     def sign_in(self, redirect: str = "https://claude.ai/api/mcp/auth_callback") -> dict:
         s, _, client = self.post_json("/register", {"redirect_uris": [redirect], "client_name": "Claude"})
@@ -482,9 +483,10 @@ class Connector(Base):
         self.assertIn(b"pairing_code", page)
         self.assertIn("frame-ancestors 'none'", hd["Content-Security-Policy"])
         code = oauth.new_pairing_code()
-        s, _, page = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": "00000000"})
+        browser = {"Origin": "null"}  # what a browser sends from a page with Referrer-Policy no-referrer
+        s, _, page = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": "00000000"}, **browser)
         self.assertIn(b"isn&#x27;t right", page)
-        s, hd, _ = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": code})
+        s, hd, _ = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": code}, **browser)
         self.assertEqual(s, 302)
         loc = urlsplit(hd["Location"])
         back = parse_qs(loc.query)
@@ -598,6 +600,8 @@ class Connector(Base):
         s, _, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, fixed,
                                  Origin="https://evil.example")
         self.assertEqual(s, 403)
+        s, _, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, fixed, Origin="null")
+        self.assertEqual(s, 403)  # only the consent form may come from an opaque origin
         s, _, b = self.post_json("/mcp", [{"jsonrpc": "2.0", "id": 1, "method": "ping"}], fixed)
         self.assertEqual(b["error"]["code"], -32600)
         for _ in range(20):
