@@ -24,8 +24,14 @@ Claude through the connector ──MCP──────┘        │  rules, O
    phone-bridge adb-pair 37123 482916
    ```
 
-   After that the bridge finds the connect port by itself. If it can't, run
-   `adb connect 127.0.0.1:<port shown on the Wireless debugging screen>`.
+   It then connects by itself. The connect port is the one under **IP address & Port**, not
+   the pairing port, and Android changes it each time Wireless debugging turns on. The bridge
+   looks it up again whenever the connection drops. If it ever can't, connect by hand with
+   that port:
+
+   ```bash
+   phone-bridge adb-connect 40139
+   ```
 4. `phone-bridge check` lists anything missing, and whether adb reaches the phone.
 5. `phone-bridge start`. Claude Code (`phone-rc start`) can now run `phone help`.
 
@@ -110,4 +116,5 @@ phone-bridge pair                new pairing code for the connector
 phone-bridge token new | off     fixed token for apps that send a header
 phone-bridge call ACTION ...     run an action yourself
 phone-bridge adb-pair PORT CODE  pair adb with this phone once
+phone-bridge adb-connect PORT    connect by hand, with the port under IP address & Port
 ```

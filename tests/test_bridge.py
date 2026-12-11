@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,9 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 KIT = Path(__file__).resolve().parent.parent
@@ -48,8 +52,23 @@ FAKES = {
 import os, sys
 a = sys.argv[1:]
 open(os.environ["CALLS"], "a").write("adb " + " ".join(a) + "\\n")
+T = os.environ["FAKE_T"]
+devs = open(T + "/adb_devices").read().splitlines()
+listen = open(T + "/adb_listen").read().strip() if os.path.exists(T + "/adb_listen") else ""
 if a[:1] == ["devices"]:
-    print("List of devices attached\\n127.0.0.1:37011\\tdevice"); sys.exit()
+    print("List of devices attached"); print("\\n".join(devs)); sys.exit()
+if a[:1] in (["connect"], ["disconnect"]):
+    devs = [d for d in devs if not d.startswith(a[1] + "\\t")]
+    ok = a[0] == "connect" and a[1].rsplit(":", 1)[1] == listen
+    open(T + "/adb_devices", "w").write("".join(d + "\\n" for d in devs + [a[1] + "\\tdevice"] * ok))
+    print(("connected to " if ok else "failed to connect to ") + a[1]); sys.exit()
+if a[:1] == ["pair"]:
+    print("Successfully paired to " + a[1]); sys.exit()
+if a[:2] == ["mdns", "services"]:
+    print("List of discovered mdns services")
+    if os.path.exists(T + "/mdns"):
+        print(open(T + "/mdns").read().strip())
+    sys.exit()
 if a[:1] == ["-s"]:
     a = a[2:]
 cmd = " ".join(a[1:])
@@ -61,6 +80,8 @@ elif "dumpsys window" in cmd:
     front = open(os.environ["FAKE_T"] + "/front").read().strip()
     print("  mCurrentFocus=Window{{4f2a u0 " + front + "/" + front + ".Main}}")
 """,
+    "getprop": '#!/bin/sh\n[ "$1" = service.adb.tls.port ] && [ -f "$FAKE_T/tls_port" ] && cat "$FAKE_T/tls_port"\n'
+               'exit 0',
     "termux-battery-status": '#!/bin/sh\necho \'{"percentage": 81, "status": "DISCHARGING", '
                              '"temperature": 33.4, "plugged": "UNPLUGGED"}\'',
     "termux-notification": '#!/bin/sh\necho "notify $*" >> "$CALLS"',
@@ -107,6 +128,11 @@ def setUpModule() -> None:
         (z / "temp").write_text(temp)
         (z / "type").write_text(kind)
     front("com.android.chrome")
+    adb_devices("127.0.0.1:37011\tdevice")
+
+
+def adb_devices(*lines: str) -> None:
+    (T / "adb_devices").write_text("".join(f"{ln}\n" for ln in lines))
 
 
 def tearDownModule() -> None:
@@ -122,8 +148,19 @@ def calls() -> str:
     return LOG.read_text() if LOG.exists() else ""
 
 
-from phonekit import approvals, audit, config, core, jobs, oauth, server, spool, tunnel  # noqa: E402
-from phonekit.__main__ import main as cli  # noqa: E402
+from phonekit import (
+    approvals,
+    audit,
+    config,
+    core,
+    jobs,
+    oauth,
+    server,
+    spool,
+    system,
+    tunnel,
+)
+from phonekit.__main__ import main as cli
 
 
 def configure(toml: str = "") -> None:
@@ -563,6 +600,73 @@ class Tunnel(Base):
         with self.assertRaises(PhoneError):
             tunnel.start("named")
 
+
+
+class AdbDiscovery(Base):
+    """The connect port differs from the pairing port and changes after a toggle or reboot."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        adb_devices()
+        for f in ("tls_port", "mdns", "adb_listen"):
+            (T / f).unlink(missing_ok=True)
+        system.Adb.PORT_FILE.unlink(missing_ok=True)
+        system.Adb._serial = None
+        self.no_scan = mock.patch.object(system.Adb, "SCAN", range(0))
+        self.no_scan.start()
+
+    def tearDown(self) -> None:
+        mock.patch.stopall()
+        adb_devices("127.0.0.1:37011\tdevice")
+        system.Adb._serial = None
+
+    def cli_out(self, *argv: str) -> tuple[int, str]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli(list(argv))
+        return rc, buf.getvalue()
+
+    def test_pair_then_connects_on_the_announced_port(self) -> None:
+        (T / "tls_port").write_text("40139\n")
+        (T / "adb_listen").write_text("40139")
+        rc, out = self.cli_out("adb-pair", "33599", "902721")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Connected: 127.0.0.1:40139", out)
+        self.assertNotIn("adb connect 127.0.0.1:33599", calls())
+        self.assertEqual(system.Adb.PORT_FILE.read_text(), "40139")
+
+    def test_new_port_after_toggle_found_by_mdns(self) -> None:
+        adb_devices("127.0.0.1:40139\toffline")
+        system.Adb.PORT_FILE.write_text("40139")
+        system.Adb._serial = "127.0.0.1:40139"
+        (T / "mdns").write_text("adb-1501225592100015-RRwYwy\t_adb-tls-connect._tcp\t192.168.1.8:41555")
+        (T / "adb_listen").write_text("41555")
+        self.assertEqual(system.Adb.serial(), "127.0.0.1:41555")
+        self.assertIn("adb disconnect 127.0.0.1:40139", calls())
+        self.assertEqual(system.Adb.PORT_FILE.read_text(), "41555")
+
+    def test_scan_finds_the_port_when_nothing_announces_it(self) -> None:
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen()
+            port = srv.getsockname()[1]
+            (T / "adb_listen").write_text(str(port))
+            with mock.patch.object(system.Adb, "SCAN", range(port - 50, port + 50)):
+                self.assertEqual(system.Adb.serial(), f"127.0.0.1:{port}")
+
+    def test_manual_connect(self) -> None:
+        (T / "adb_listen").write_text("40139")
+        rc, out = self.cli_out("adb-connect", "33599")
+        self.assertEqual(rc, 1)
+        self.assertIn("not the pairing port", out)
+        rc, out = self.cli_out("adb-connect", "40139")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Connected: 127.0.0.1:40139", out)
+
+    def test_not_found_points_to_adb_connect(self) -> None:
+        with self.assertRaises(system.PhoneError) as e:
+            system.Adb.serial()
+        self.assertIn("phone-bridge adb-connect PORT", str(e.exception))
 
 if __name__ == "__main__":
     unittest.main()

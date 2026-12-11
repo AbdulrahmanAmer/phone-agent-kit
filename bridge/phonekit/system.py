@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
 
-from .config import PREFIX, SYSROOT
+from .config import BRIDGE, PREFIX, SYSROOT
 
 
 class PhoneError(RuntimeError):
@@ -54,38 +58,84 @@ def read_sys(path: str) -> str:
 
 # ---------- adb to the phone itself (wireless debugging on 127.0.0.1) ----------
 class Adb:
-    """Finds the phone's own wireless-debugging port and keeps one connection."""
+    """Finds the phone's own wireless-debugging connect port and keeps one connection.
 
-    _lock = threading.Lock()
+    Android picks a new connect port each time wireless debugging turns on, so the port is
+    looked up again whenever the saved connection is gone: the system property first, then
+    the last port that worked, then mDNS, then a scan of this phone's own open ports.
+    """
+
+    HOST = "127.0.0.1"
+    PORT_FILE = BRIDGE / "adb_port"
+    SCAN = range(32768, 61000)  # Linux's ephemeral range, where adbd's ports land
+    _lock = threading.RLock()
     _serial: str | None = None
 
     @classmethod
     def serial(cls) -> str:
         with cls._lock:
-            if cls._serial and cls._serial in cls._devices():
-                return cls._serial
-            cls._serial = cls._connect()
+            if not (cls._serial and cls._serial in cls._devices()):
+                cls._serial = cls._connect()
             return cls._serial
 
+    @classmethod
+    def connect(cls, port: int) -> bool:
+        """Connect to one port; remember it when it works."""
+        target = f"{cls.HOST}:{port}"
+        with cls._lock:
+            run("adb", "connect", target, timeout=10, check=False)
+            if target not in cls._devices():
+                run("adb", "disconnect", target, timeout=10, check=False)  # drop a half-open entry
+                return False
+            cls.PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            cls.PORT_FILE.write_text(str(port))
+            cls._serial = target
+            return True
+
     @staticmethod
-    def _devices() -> list[str]:
+    def _devices(state: str = "device") -> list[str]:
         out = run("adb", "devices", timeout=10)
-        return [ln.split()[0] for ln in out.splitlines()[1:] if ln.endswith("\tdevice")]
+        return [ln.split()[0] for ln in out.splitlines()[1:] if ln.split()[1:2] == [state]]
 
     @classmethod
     def _connect(cls) -> str:
-        local = [d for d in cls._devices() if d.startswith(("127.0.0.1:", "localhost:"))]
+        local = [d for d in cls._devices() if d.startswith((f"{cls.HOST}:", "localhost:"))]
         if local:
             return local[0]
-        # The connect port changes each time wireless debugging turns on; mDNS announces it.
-        services = run("adb", "mdns", "services", timeout=10, check=False)
-        for port in re.findall(r"_adb-tls-connect\._tcp\.?\s+\S+:(\d+)", services):
-            target = f"127.0.0.1:{port}"
-            if "connected" in run("adb", "connect", target, timeout=10, check=False):
-                return target
+        for stale in cls._devices("offline"):  # an old port after a toggle or reboot
+            run("adb", "disconnect", stale, timeout=10, check=False)
+        tried: set[int] = set()
+        for port in cls._candidates():
+            if port in tried:
+                continue
+            tried.add(port)
+            if cls.connect(port):
+                return f"{cls.HOST}:{port}"
         raise PhoneError(
-            "Can't reach the phone over wireless debugging. Turn it on (Settings > Developer options > "
-            "Wireless debugging); the first time, pair once with: phone-bridge adb-pair")
+            "Can't reach the phone over wireless debugging. Check it's on (Settings > Developer options > "
+            "Wireless debugging). If it is, run: phone-bridge adb-connect PORT, with the port under "
+            "\"IP address & Port\". The first time, pair once with: phone-bridge adb-pair PORT CODE")
+
+    @classmethod
+    def _candidates(cls) -> Iterator[int]:
+        """Likely connect ports, cheapest lookup first. Later sources run only if needed."""
+        if has("getprop"):  # set by Android 11+ while wireless debugging is on
+            yield from _ports(str(run("getprop", "service.adb.tls.port", timeout=5, check=False)))
+        with contextlib.suppress(OSError):
+            yield from _ports(cls.PORT_FILE.read_text())
+        services = run("adb", "mdns", "services", timeout=10, check=False)
+        yield from _ports(" ".join(re.findall(r"_adb-tls-connect\._tcp\.?\s+\S*?:(\d+)", str(services))))
+        yield from cls._open_ports()[:8]
+
+    @classmethod
+    def _open_ports(cls) -> list[int]:
+        def is_open(port: int) -> bool:
+            with socket.socket() as s:
+                s.settimeout(0.2)
+                return s.connect_ex((cls.HOST, port)) == 0
+
+        with ThreadPoolExecutor(max_workers=256) as pool:
+            return [p for p, up in zip(cls.SCAN, pool.map(is_open, cls.SCAN), strict=True) if up]
 
     @classmethod
     def shell(cls, *args: str, timeout: float = 20) -> str:
@@ -95,6 +145,10 @@ class Adb:
     @classmethod
     def exec_out(cls, *args: str, timeout: float = 30) -> bytes:
         return run("adb", "-s", cls.serial(), "exec-out", shlex.join(args), timeout=timeout, binary=True)
+
+
+def _ports(text: str) -> list[int]:
+    return [int(n) for n in re.findall(r"\d+", text) if 0 < int(n) < 65536]
 
 
 def foreground_app() -> str | None:

@@ -6,6 +6,7 @@
   status | check | pair | approve ID | deny ID | pending | token new|off | log [N] | policy
   call ACTION [values]                        run an action yourself, as the owner
   adb-pair PORT CODE                          pair adb with this phone once (wireless debugging)
+  adb-connect PORT                            connect by hand, if the port isn't found by itself
 """
 
 from __future__ import annotations
@@ -237,12 +238,29 @@ def cmd_call(a: argparse.Namespace) -> int:
 
 def cmd_adb_pair(a: argparse.Namespace) -> int:
     print(system.run("adb", "pair", f"127.0.0.1:{a.port}", a.code, timeout=30, check=False))
-    try:
-        print(f"Connected: {system.Adb.serial()}")
-    except system.PhoneError as e:
-        print(e)
+    return _adb_report()
+
+
+def cmd_adb_connect(a: argparse.Namespace) -> int:
+    if not system.Adb.connect(a.port):
+        print(f"Couldn't connect on port {a.port}. Use the port under \"IP address & Port\" on the "
+              "Wireless debugging screen, not the pairing port.")
         return 1
-    return 0
+    return _adb_report()
+
+
+def _adb_report(tries: int = 3) -> int:
+    """Find the connect port after pairing; Android can take a moment to announce it."""
+    for i in range(tries):
+        try:
+            print(f"Connected: {system.Adb.serial()}")
+            return 0
+        except system.PhoneError as e:
+            if i == tries - 1:
+                print(e)
+            else:
+                time.sleep(2)
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("port")
     ap.add_argument("code")
     ap.set_defaults(fn=cmd_adb_pair)
+    ac = sub.add_parser("adb-connect", help="connect adb by hand, with the port under IP address & Port")
+    ac.add_argument("port", type=int)
+    ac.set_defaults(fn=cmd_adb_connect)
     sv = sub.add_parser("serve")  # internal: the daemon
     sv.add_argument("--mcp", action="store_true")
     sv.set_defaults(fn=lambda a: serve(a.mcp))
