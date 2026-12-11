@@ -12,6 +12,8 @@ protocol = "http2"     # http2 (steady on mobile data), quic or auto
 tunnel_name = ""       # named tunnel: its name in your Cloudflare account
 public_url = ""        # named tunnel: its https address, e.g. https://phone.example.com
 xos_freezer = ""       # "off": keep XOS's freezer off (Infinix, Tecno, itel). Set by: phone-bridge xos-freezer off
+termux_terminal = false  # true: Claude may open terminals in Termux itself (adb, phone-bridge). Set by:
+                         # phone-bridge termux-terminal on. They can do anything Termux can.
 
 # Claude Code in Ubuntu, through the `phone` command. Claude Code already asks you in
 # Claude Duet before each command it runs, so these are allow by default.
@@ -42,6 +44,18 @@ expire_seconds = 300   # an unanswered request expires after this
 
 [sandbox]
 isolated = true        # Ubuntu can't see Termux's or Android's files. Keep it on.
+
+[apps]
+# Names Claude can use for apps in open_app and expect_package, besides the names on the
+# home screen. Upper or lower case doesn't matter. Add your own: "name" = "package".
+duet = "com.anthropic.aibo"
+"claude duet" = "com.anthropic.aibo"
+claude = "com.anthropic.claude"
+termux = "com.termux"
+youtube = "com.google.android.youtube"
+whatsapp = "com.whatsapp"
+telegram = "org.telegram.messenger"
+chrome = "com.android.chrome"
 
 [watch]
 notify_after = 5       # minutes the public address may be dead before a notice (no address in it)

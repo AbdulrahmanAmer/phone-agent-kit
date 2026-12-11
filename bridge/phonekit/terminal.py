@@ -1,10 +1,11 @@
 """Terminals in tmux that Claude types into and reads, and the owner can watch live.
 
-Each one is a tmux session named pk-<name>. The connector's terminals run inside the isolated
-Ubuntu sandbox, like jobs, so they can't reach the bridge's own files or its OK step; a plain
-Termux shell is only for the owner's own checks (phone-bridge doctor). Typing goes through
-tmux, not the screen, so it works whatever app is in front, and reading returns the
-terminal's own text.
+Each one is a tmux session named pk-<name>. Terminals run inside the isolated Ubuntu sandbox,
+like jobs, so they can't reach the bridge's own files or its OK step. A Termux terminal (named
+termux or termux-<name>) runs in Termux itself, with adb and phone-bridge, only while the owner
+has turned it on (phone-bridge termux-terminal on). Typing goes through tmux, not the screen, so
+it works whatever app is in front, and reading returns the terminal's own text. tmux runs apart
+from the bridge, so terminals stay open when the bridge restarts; the kill switch closes them.
 Watch one in Termux with `tmux attach -t pk-<name>`; detach with Ctrl+B, then D.
 """
 
@@ -41,7 +42,11 @@ def names() -> list[str]:
     return sorted(s.removeprefix(PREFIX) for s in out.split() if s.startswith(PREFIX))
 
 
-def _pick(name: str | None) -> str:
+def is_termux(name: str) -> bool:
+    return name == "termux" or name.startswith("termux-")
+
+
+def pick(name: str | None) -> str:
     live = names()
     if name is None and len(live) == 1:
         return live[0]
@@ -59,12 +64,13 @@ def start(where: Where, name: str | None = None) -> str:
         return f"Terminal {name} is already running. Read it with term_read."
     cmd = distro_login(_START[where]) if where in _START else []
     run("tmux", "new-session", "-d", "-s", PREFIX + name, "-x", "120", "-y", "40", *cmd)
-    return (f"Started terminal {name} ({where}). The owner can watch with: tmux attach -t {PREFIX}{name}\n"
+    return (f"Started terminal {name} ({where}). It stays open when the bridge restarts. "
+            f"The owner can watch with: tmux attach -t {PREFIX}{name}\n"
             + read(name, 40, settle=2))
 
 
 def send(text: str, name: str | None, enter: bool, wait: int) -> str:
-    name = _pick(name)
+    name = pick(name)
     run("tmux", "send-keys", "-t", _target(name), "-l", "--", text)
     if enter:
         run("tmux", "send-keys", "-t", _target(name), "Enter")
@@ -74,14 +80,14 @@ def send(text: str, name: str | None, enter: bool, wait: int) -> str:
 def keys(names_: list[str], name: str | None, wait: int) -> str:
     if bad := [k for k in names_ if k not in KEYS]:
         raise ValueError(f"Unknown keys {bad}. Allowed: {', '.join(KEYS)}")
-    name = _pick(name)
+    name = pick(name)
     run("tmux", "send-keys", "-t", _target(name), *(KEYS[k] for k in names_))
     return read(name, 40, settle=wait)
 
 
 def read(name: str | None, lines: int, settle: float = 0) -> str:
     """The terminal's last lines, so a send shows what really happened rather than claiming it."""
-    name = _pick(name)
+    name = pick(name)
     time.sleep(settle)
     out = run("tmux", "capture-pane", "-p", "-J", "-t", _target(name), "-S", f"-{lines}")
     body = "\n".join(ln.rstrip() for ln in out.rstrip().splitlines()) or "(empty)"
@@ -89,7 +95,7 @@ def read(name: str | None, lines: int, settle: float = 0) -> str:
 
 
 def stop(name: str | None) -> str:
-    name = _pick(name)
+    name = pick(name)
     run("tmux", "kill-session", "-t", f"={PREFIX}{name}")
     return f"Closed terminal {name}."
 

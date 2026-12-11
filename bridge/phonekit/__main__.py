@@ -13,6 +13,7 @@
   adb-pair PORT CODE                          pair adb with this phone once (wireless debugging)
   adb-connect PORT                            connect by hand, if the port isn't found by itself
   xos-freezer off|on|status                   Infinix, Tecno, itel: stop XOS freezing Termux (needs adb)
+  termux-terminal on|off|status               let Claude open terminals in Termux itself (adb, phone-bridge)
 """
 
 from __future__ import annotations
@@ -281,7 +282,8 @@ def cmd_status(_: argparse.Namespace) -> int:
     print(f"Start at boot:   {'on' if BOOT_FILE.exists() else 'off'}")
     print(f"Tunnel:          {'up, ' + base_url() + '/mcp' if tunnel.running() else 'down'}")
     print(f"Signed-in apps:  {auth['signed_in']}  (fixed token {'on' if auth['fixed_token'] else 'off'})")
-    print(f"Terminals:       {', '.join(terminal.names()) or 'none'}")
+    print(f"Terminals:       {', '.join(terminal.names()) or 'none'}"
+          f"  (Termux terminals {'on' if cfg['server']['termux_terminal'] else 'off'})")
     print(f"Waiting for your OK: {len(approvals.pending())}")
     running = [j for j in jobs.all_jobs() if j.state == "running"]
     print(f"Running jobs:    {len(running)}")
@@ -327,6 +329,22 @@ def cmd_xos_freezer(a: argparse.Namespace) -> int:
         print("XOS may turn it back on after a restart. So the watchdog runs then too: phone-bridge boot on")
     elif a.state == "on":
         print("On again: XOS will freeze Termux about 5 s after it leaves the screen, and Claude loses the phone.")
+    return 0
+
+
+def cmd_termux_terminal(a: argparse.Namespace) -> int:
+    """Whether Claude may open terminals in Termux itself, where adb and phone-bridge are."""
+    if a.state != "status":
+        set_server(termux_terminal=a.state == "on")
+        audit.record("owner", "termux-terminal", {"state": a.state}, "ok")
+        if a.state == "off":
+            for name in filter(terminal.is_termux, terminal.names()):
+                terminal.stop(name)
+    on = settings()["server"]["termux_terminal"]
+    print(f"Termux terminals: {'on' if on else 'off'}")
+    if on:
+        print("Claude can run any command Termux can (adb, logcat, phone-bridge), including ones that change the\n"
+              "bridge's own settings. Every call is in phone-bridge log; phone-bridge kill closes the terminals.")
     return 0
 
 
@@ -622,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
     xf.add_argument("state", choices=("off", "on", "status"))
     xf.add_argument("--any-version", action="store_true", help="try on a Usf version the kit wasn't checked on")
     xf.set_defaults(fn=cmd_xos_freezer)
+    tt = sub.add_parser("termux-terminal", help="let Claude open terminals in Termux itself (adb, phone-bridge)")
+    tt.add_argument("state", choices=("on", "off", "status"))
+    tt.set_defaults(fn=cmd_termux_terminal)
     sv = sub.add_parser("serve")  # internal: the daemon
     sv.add_argument("--mcp", action="store_true")
     sv.set_defaults(fn=lambda a: serve(a.mcp))

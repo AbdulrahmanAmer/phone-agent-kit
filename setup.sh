@@ -27,7 +27,8 @@ KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/liste
            device-check.sh setup.sh uninstall.sh
            templates/CLAUDE.md templates/.gitignore templates/rc-settings.json templates/bridge-config.toml
            bridge/phone bridge/pyproject.toml "$KIT_DIR"/bridge/phonekit/*.py
-           bridge/android/UsfHiber.java bridge/android/usf-hiber.dex bridge/android/build.sh)
+           bridge/android/UsfHiber.java bridge/android/usf-hiber.dex bridge/android/build.sh
+           bridge/android/AppLabels.java bridge/android/app-labels.dex)
 KIT_FILES=("${KIT_FILES[@]#"$KIT_DIR/"}")
 
 usage() {

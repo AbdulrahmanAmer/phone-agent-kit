@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from . import approvals, audit, jobs, sandboxfs, system, terminal
+from . import appnames, approvals, audit, jobs, sandboxfs, system, terminal
 from .config import SANDBOX, settings
 from .system import Adb, PhoneError
 
@@ -259,11 +259,20 @@ def overview() -> str:
     return "\n".join(out)
 
 
-@action("apps", "read", "List apps", "Installed apps (package names). Optional filter text.",
-        Param("filter", "string", "Only names containing this", required=False, max_len=60))
+@action("apps", "read", "List apps",
+        "Apps on the home screen: name, then package. open_app and expect_package take either. Optional filter.",
+        Param("filter", "string", "Only apps whose name or package contains this", required=False, max_len=60))
 def apps(filter: str | None = None) -> str:
-    names = [p for p in system.packages() if not filter or filter.lower() in p.lower()]
-    return f"{len(names)} apps:\n" + "\n".join(names)
+    found = appnames.known(refresh=appnames.stale())
+    note = ""
+    if not found:  # names come through wireless debugging; Termux's own pm still lists packages
+        found, note = dict.fromkeys(system.packages(), ""), "\nNames need wireless debugging; packages only."
+    f = (filter or "").casefold()
+    rows = sorted((label.casefold(), f"{label}: {pkg}" if label else pkg) for pkg, label in found.items()
+                  if f in f"{label} {pkg}".casefold())
+    also = [f"{name} = {pkg}" for name, pkg in settings()["apps"].items() if f in f"{name} {pkg}"]
+    return (f"{len(rows)} apps:\n" + "\n".join(row for _, row in rows) + note
+            + (f"\nAlso these names (config.toml [apps]): {', '.join(also)}" if also else ""))
 
 
 # ---------- screen ----------
@@ -326,16 +335,16 @@ def screen_text() -> str:
 
 # ---------- control ----------
 _ON_SCREEN: dict[str, bool] = {"guard": True, "screen": True, "shot": True}  # acts on what's on screen
-_PKG = r"[A-Za-z][\w]*(\.[A-Za-z][\w]*)+"
-_EXPECT = Param("expect_package", "string", "Only act if this app is in front (package name), so a call or "
-                "notification that took over can't receive it", required=False, pattern=_PKG, max_len=150)
+_APP = r"[\w .,&'+!?()·:-]+"  # an app's name (YouTube, Duet, any script) or package
+_EXPECT = Param("expect_package", "string", "Only act if this app is in front (name or package), so a call or "
+                "notification that took over can't receive it", required=False, pattern=_APP, max_len=150)
 _SETTLE = 1.0  # seconds after an app comes up, for pop-ups (heads-up notifications) that come with the switch
 
 
 def _front(expect: str | None) -> str | None:
     """The app in front, after checking it's the one the caller expects."""
     front = system.foreground_app()
-    if expect and front != expect:
+    if expect and front != (expect := appnames.resolve(expect)):
         raise PhoneError(f"Not done: {front or 'an unknown app'} is in front, not {expect}. "
                          "Something took over; open the app again, then retry.")
     return front
@@ -426,9 +435,11 @@ def key(key: str, expect_package: str | None = None) -> str:
 _TO_APP = ("enter", "delete", "tab")  # keys that act inside the app in front
 
 
-@action("open_app", "control", "Open app", "Open an app by package name (see apps).",
-        Param("package", "string", "Package name, e.g. com.android.chrome", pattern=_PKG, max_len=150), shot=True)
+@action("open_app", "control", "Open app", "Open an app by its name or package (see apps).",
+        Param("package", "string", "The app's name as on the home screen (YouTube, Duet) or its package, "
+              "e.g. com.android.chrome", pattern=_APP, max_len=150), shot=True)
 def open_app(package: str) -> str:
+    package = appnames.resolve(package)
     if blocked(package):
         raise PermissionError(f"{package} is on the blocked list (banking, wallet, passwords).")
     system.launch(package)
@@ -549,13 +560,31 @@ _WAIT = Param("wait", "integer", "Seconds to wait before reading the screen back
               min=0, max=30, default=2)
 
 
+def _termux_check(name: str) -> str:
+    if terminal.is_termux(name) and not settings()["server"]["termux_terminal"]:
+        raise PermissionError("Termux terminals are turned off. The owner turns them on in Termux with: "
+                              "phone-bridge termux-terminal on")
+    return name
+
+
+def _term(name: str | None) -> str:
+    """The terminal meant, after checking a Termux terminal is still turned on."""
+    return _termux_check(terminal.pick(name))
+
+
 @action("term_start", "job", "Open a terminal",
-        "Open a terminal in tmux, inside the Ubuntu sandbox: ubuntu (a shell) or claude (Claude Code, one step). "
-        "Returns its first screen. The owner can watch it with tmux attach.",
-        Param("where", "string", "Which shell", enum=("ubuntu", "claude")),
-        Param("name", "string", "Name, defaults to where", required=False, pattern=terminal.NAME, max_len=20))
+        "Open a terminal in tmux: ubuntu (a shell in the sandbox), claude (Claude Code there, one step), or termux "
+        "(Termux itself, with adb, logcat, dumpsys and phone-bridge; only when the owner turned it on). Returns its "
+        "first screen. The owner can watch it with tmux attach.",
+        Param("where", "string", "Which shell", enum=("ubuntu", "claude", "termux")),
+        Param("name", "string", "Name, defaults to where; a Termux terminal's starts with termux", required=False,
+              pattern=terminal.NAME, max_len=20))
 def term_start(where: terminal.Where, name: str | None = None) -> str:
-    return terminal.start(where, name)
+    name = name or where
+    if terminal.is_termux(name) != (where == "termux"):
+        raise ValueError("Names that start with termux are for Termux terminals, and theirs must start with it, "
+                         "e.g. termux-logs.")
+    return terminal.start(where, _termux_check(name))
 
 
 @action("term_run", "job", "Type in a terminal",
@@ -563,20 +592,20 @@ def term_start(where: terminal.Where, name: str | None = None) -> str:
         Param("text", "string", "Command or prompt", max_len=4000, private=True), _TERM,
         Param("enter", "boolean", "Press Enter after", required=False, default=True), _WAIT)
 def term_run(text: str, name: str | None = None, enter: bool = True, wait: int = 2) -> str:
-    return terminal.send(text, name, enter, wait)
+    return terminal.send(text, _term(name), enter, wait)
 
 
 @action("term_keys", "job", "Keys to a terminal",
         "Press keys in a terminal (e.g. 1, enter, escape, ctrl-c to answer or stop), then return its screen.",
         Param("keys", "array", "Keys", enum=tuple(terminal.KEYS)), _TERM, _WAIT)
 def term_keys(keys: list[str], name: str | None = None, wait: int = 2) -> str:
-    return terminal.keys(keys, name, wait)
+    return terminal.keys(keys, _term(name), wait)
 
 
 @action("term_read", "read", "Read a terminal", "The last lines of a terminal's screen.", _TERM,
         Param("lines", "integer", "Lines", required=False, min=10, max=500, default=80))
 def term_read(name: str | None = None, lines: int = 80) -> str:
-    return terminal.read(name, lines)
+    return terminal.read(_term(name), lines)
 
 
 @action("term_stop", "job", "Close a terminal", "Close a terminal and end what runs in it.", _TERM, readonly=True)

@@ -28,11 +28,13 @@ SPOOL = "/root/.phone-bridge"                 # inside Ubuntu
 RC_SETTINGS = "/root/.phone-kit/rc-settings.json"
 LEVELS = ("allow", "ask", "deny")
 KINDS = ("read", "screen", "control", "job")
+PACKAGE = r"[A-Za-z]\w*(?:\.[A-Za-z]\w*)+"  # an Android package name, e.g. com.android.chrome
 
 DEFAULTS: dict[str, Any] = {
     "server": {
         "port": 8765, "mcp": False, "tunnel": "quick", "protocol": "http2", "tunnel_name": "", "public_url": "",
         "xos_freezer": "",  # "off": the watchdog keeps XOS's freezer off (phone-bridge xos-freezer off)
+        "termux_terminal": False,  # Claude may open terminals in Termux itself (phone-bridge termux-terminal on)
     },
     # Claude Code inside Ubuntu already asks you in Duet before each command.
     "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow"},
@@ -51,6 +53,12 @@ DEFAULTS: dict[str, Any] = {
     # The watchdog checks the public address once a minute. After notify_after dead minutes it tells you;
     # after new_tunnel_after (0 = never) it starts a new tunnel, which gives a quick tunnel a new address.
     "watch": {"notify_after": 5, "new_tunnel_after": 0},
+    # Names Claude can use in open_app and expect_package, besides the names on the home screen.
+    "apps": {
+        "duet": "com.anthropic.aibo", "claude duet": "com.anthropic.aibo", "claude": "com.anthropic.claude",
+        "termux": "com.termux", "youtube": "com.google.android.youtube", "whatsapp": "com.whatsapp",
+        "telegram": "org.telegram.messenger", "chrome": "com.android.chrome",
+    },
 }
 
 
@@ -70,6 +78,9 @@ def settings() -> dict[str, Any]:
         for kind in KINDS:
             if merged[channel].get(kind) not in LEVELS:
                 raise ValueError(f"{CONFIG_FILE}: [{channel}] {kind} must be one of {', '.join(LEVELS)}")
+    merged["apps"] = {" ".join(name.casefold().split()): pkg for name, pkg in merged["apps"].items()}
+    if bad := [name for name, pkg in merged["apps"].items() if not re.fullmatch(PACKAGE, str(pkg))]:
+        raise ValueError(f"{CONFIG_FILE}: [apps] {bad[0]} must be a package name, e.g. com.android.chrome")
     return merged
 
 

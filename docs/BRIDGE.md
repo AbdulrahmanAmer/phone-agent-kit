@@ -59,8 +59,22 @@ delete, tab) also take `expect_package`: they refuse, and send nothing, when a d
 front, for example after a notification tap opened another app. `open-app` waits a second after the
 app comes up and says so if something else came to the front.
 
+**Apps by name.** `open-app` and `expect_package` take an app's name as well as its package: "Duet"
+is Claude Duet (`com.anthropic.aibo`) and "Claude" the regular Claude app (`com.anthropic.claude`).
+Names come from `[apps]` in `config.toml` first, which you can edit, then from the names on the home
+screen, which a small helper (`bridge/android/AppLabels.java`) reads through adb and the bridge keeps
+in `apps.json`. Case doesn't matter; an exact name wins over one that only starts with it, and a name
+that fits more than one app comes back with the candidates rather than a guess. `apps` lists each
+app's name and package. Without wireless debugging, only `[apps]` names and packages work.
+
 **Terminals.** `term-start` opens a tmux terminal inside the isolated Ubuntu sandbox:
-`ubuntu` for a shell, or `claude` to start Claude Code in one step. `term-run` types and
+`ubuntu` for a shell, or `claude` to start Claude Code in one step. A `termux` terminal runs in
+Termux itself, so Claude can run `adb shell`, `logcat`, `dumpsys` or `phone-bridge doctor` with no
+screen involved; it is off until you run `phone-bridge termux-terminal on`, because it can do
+anything Termux can, including changing the bridge's own settings and approving its own requests.
+Its names start with `termux` (`termux`, `termux-logs`). Every call is in the change log,
+`phone-bridge termux-terminal off` closes them, and so does the kill switch. Terminals run in tmux,
+apart from the bridge, so they stay open when the bridge restarts. `term-run` types and
 presses Enter, `term-keys` presses keys like `1`, `enter` or `ctrl-c`, and both return the
 terminal's screen, so Claude sees what happened instead of guessing. Watch one in Termux with
 `tmux attach -t pk-claude` (detach with Ctrl+B, then D). They need `pkg install tmux`.
@@ -94,7 +108,7 @@ Ask from a Claude Duet call, through Remote Control (`phone-rc start`) or the co
 | Turn on Do Not Disturb | `phone dnd on` (or `priority`, `alarms`, `off`) |
 | Open WhatsApp to a chat without sending | `phone open-chat +201001234567 --draft "On my way"` |
 | Screenshot and describe the screen | `phone screenshot`, then Claude reads `/root/phone/screens/…` (or `phone screen-text`) |
-| List installed apps | `phone apps` |
+| List installed apps | `phone apps` (names and packages) |
 
 Gate 1 passes when at least 4 of 5 work with no PC, every change was asked first, and every
 change is in the change log (`git log -- .phone` in `/root/phone`).
@@ -152,4 +166,6 @@ phone-bridge adb-connect PORT    connect by hand, with the port under IP address
 phone-bridge xos-freezer off | on | status [--any-version]
                                  Infinix, Tecno, itel: stop XOS freezing Termux in the
                                  background (see docs/CONNECTOR.md); needs adb
+phone-bridge termux-terminal on | off | status
+                                 let Claude open terminals in Termux itself (adb, phone-bridge)
 ```

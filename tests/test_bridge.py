@@ -118,6 +118,8 @@ def xos(cmd: str) -> int | None:
 
 
 def shell(cmd: str) -> int:
+    if "AppLabels" in cmd:  # the app-names helper: "package<TAB>name" lines from $FAKE_T/labels
+        print(read("labels")); return 1 if has("labels_fail") else 0
     if (code := xos(cmd)) is not None:
         return code
     if cmd.startswith("dumpsys input"):  # the input dispatcher's windows, top first, from $FAKE_T/input
@@ -284,6 +286,7 @@ def calls() -> str:
 from phonekit import __main__ as bridge_main
 from phonekit import (
     actions,
+    appnames,
     approvals,
     audit,
     config,
@@ -314,6 +317,7 @@ class Base(unittest.TestCase):
         front("com.android.chrome")
         oauth.FAILURES._hits.clear()
         shutil.rmtree(approvals.DIR, ignore_errors=True)
+        appnames.CACHE.unlink(missing_ok=True)
 
 
 class Reports(Base):
@@ -560,10 +564,29 @@ class Terminals(Base):
         cli(["kill"])
         self.assertIn("tmux kill-session -t =pk-claude", calls())
 
-    def test_connector_terminals_stay_in_the_sandbox(self) -> None:
+    def test_termux_terminals_only_while_the_owner_has_them_on(self) -> None:
         r = core.call("mcp", "term_start", {"where": "termux"}, approved=True)
         self.assertEqual(r.code, 1)
+        self.assertIn("phone-bridge termux-terminal on", r.text)
         self.assertNotIn("new-session", calls())
+        with redirect_stdout(io.StringIO()):
+            cli(["termux-terminal", "on"])
+        self.addCleanup(lambda: configure("[approvals]\nwait_seconds = 1\n"))
+        r = core.call("mcp", "term_start", {"where": "termux"}, approved=True)
+        self.assertIn("stays open when the bridge restarts", r.text)
+        self.assertRegex(calls(), r"tmux new-session -d -s pk-termux -x 120 -y 40\n")  # Termux's own shell
+        self.assertIn("phone-bridge doctor", core.call("mcp", "term_run", {"text": "phone-bridge doctor", "wait": 0},
+                                                       approved=True).text)
+        for where, name in (("ubuntu", "termux-x"), ("termux", "logs")):
+            self.assertEqual(core.call("local", "term_start", {"where": where, "name": name}).code, 1)
+        self.assertEqual(audit.tail(1)[0]["action"], "term_start")
+        with redirect_stdout(io.StringIO()):
+            cli(["termux-terminal", "off"])
+        self.assertIn("tmux kill-session -t =pk-termux", calls())
+        core.call("local", "term_start", {"where": "ubuntu"})
+        (T / "tmux.pk-termux").write_text("left over\n")
+        r = core.call("local", "term_read", {"name": "termux"})
+        self.assertIn("turned off", r.text)
 
     def test_reading_needs_no_ok_but_typing_does(self) -> None:
         configure("[approvals]\nwait_seconds = 0\n")
@@ -1539,6 +1562,91 @@ class TapSafety(Base):
         self.assertIn("then com.anthropic.duet.test came to the front", r.text)
         r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
         self.assertIn("expect_package=org.telegram.messenger", r.text)
+
+
+class AppNames(Base):
+    """'Duet' means Claude Duet and 'Claude' the regular Claude app; other names come from the launcher."""
+
+    LABELS = (("com.google.android.youtube", "YouTube"), ("com.google.android.apps.youtube.music", "YouTube Music"),
+              ("com.transsion.gallery", "Gallery"), ("com.android.dialer", "Phone"),
+              ("com.transsion.phonemaster", "Phone Master"), ("com.booking", "Booking.com"),
+              ("org.telegram.messenger", "Telegram"))
+
+    def setUp(self) -> None:
+        super().setUp()
+        (T / "labels").write_text("".join(f"{p}\t{n}\n" for p, n in self.LABELS) + "W/ActivityThread: noise\n")
+        for f in ("labels_fail", "pushed_dex"):
+            (T / f).unlink(missing_ok=True)
+        self.addCleanup((T / "labels").unlink, missing_ok=True)
+
+    def helper_runs(self) -> int:
+        return calls().count("AppLabels")
+
+    def test_set_names_win_and_ignore_case_and_spaces(self) -> None:
+        for name, pkg in (("Duet", "com.anthropic.aibo"), ("  claude   DUET ", "com.anthropic.aibo"),
+                          ("Claude", "com.anthropic.claude"), ("termux", "com.termux")):
+            self.assertEqual(appnames.resolve(name), pkg)
+        self.assertEqual(self.helper_runs(), 0)
+
+    def test_launcher_names_exact_first_then_start_and_ambiguity_lists_candidates(self) -> None:
+        self.assertEqual(appnames.resolve("gallery"), "com.transsion.gallery")
+        self.assertEqual(appnames.resolve("Phone"), "com.android.dialer")  # exact beats "Phone Master"
+        self.assertEqual(appnames.resolve("phone mas"), "com.transsion.phonemaster")
+        self.assertEqual(appnames.resolve("Booking.com"), "com.booking")  # looks like a package, isn't one
+        with self.assertRaises(system.PhoneError) as e:
+            appnames.resolve("you")
+        self.assertIn("fits 2 apps: YouTube (com.google.android.youtube); YouTube Music", str(e.exception))
+        self.assertEqual(self.helper_runs(), 1)  # read once, then cached
+        self.assertEqual(hashlib.sha256((T / "pushed_dex").read_bytes()).hexdigest(), appnames.HELPER_SHA256)
+
+    def test_unknown_names_read_the_phone_again_only_when_the_cache_is_old(self) -> None:
+        appnames.resolve("gallery")
+        with self.assertRaises(system.PhoneError) as e:
+            appnames.resolve("Nothing Like This")
+        self.assertIn("No app called 'Nothing Like This'", str(e.exception))
+        self.assertEqual(self.helper_runs(), 1)
+        with mock.patch.object(appnames, "STALE", -1):
+            self.assertRaises(system.PhoneError, appnames.resolve, "Nothing Like This")
+        self.assertEqual(self.helper_runs(), 2)
+
+    def test_packages_need_no_lookup_and_a_broken_helper_leaves_names_to_config(self) -> None:
+        self.assertEqual(appnames.resolve("com.example.app"), "com.example.app")
+        self.assertEqual(self.helper_runs(), 0)
+        (T / "labels_fail").touch()
+        self.assertRaises(system.PhoneError, appnames.resolve, "Gallery")
+        self.assertEqual(appnames.resolve("Telegram"), "org.telegram.messenger")
+
+    def test_open_app_and_expect_package_take_names(self) -> None:
+        r = core.call("local", "open_app", {"package": "Telegram"})
+        self.assertTrue(r.text.startswith("Done: org.telegram.messenger is in front."), r.text)
+        front("com.anthropic.aibo")
+        r = core.call("local", "type_text", {"text": "hi", "expect_package": "YouTube"})
+        self.assertIn("com.anthropic.aibo is in front, not com.google.android.youtube", r.text)
+        self.assertEqual(core.call("local", "type_text", {"text": "hi", "expect_package": "duet"}).code, 0)
+        r = core.call("local", "open_app", {"package": "you"})
+        self.assertEqual(r.code, 1)
+        self.assertIn("fits 2 apps", r.text)
+
+    def test_apps_lists_name_then_package_and_falls_back_to_packages(self) -> None:
+        txt = core.call("local", "apps", {"filter": "phone"}).text
+        self.assertIn("2 apps:\nPhone: com.android.dialer\nPhone Master: com.transsion.phonemaster", txt)
+        self.assertNotIn("YouTube", txt)
+        self.assertIn("Also these names", core.call("local", "apps", {"filter": "duet"}).text)
+        appnames.CACHE.unlink()
+        (T / "labels_fail").touch()
+        txt = core.call("local", "apps").text
+        self.assertIn("com.whatsapp", txt)
+        self.assertIn("Names need wireless debugging", txt)
+
+    def test_names_in_config_are_checked(self) -> None:
+        configure('[apps]\n"My Notes" = "com.example.notes"\n')
+        self.assertEqual(appnames.resolve("my notes"), "com.example.notes")
+        configure('[apps]\nnotes = "rm -rf /"\n')
+        self.assertRaises(ValueError, config.settings)
+
+    def test_helper_is_the_one_built_from_source(self) -> None:
+        self.assertEqual(hashlib.sha256(appnames.HELPER.read_bytes()).hexdigest(), appnames.HELPER_SHA256)
+        self.assertEqual(appnames.HELPER.read_bytes()[:4], b"dex\n")
 
 
 if __name__ == "__main__":

@@ -177,6 +177,10 @@ and `phone-bridge doctor`. Found there and fixed:
 - **A notification over the app** took a tap meant for YouTube's search button and opened another
   app, which then got the typing. Taps now refuse a point that a notification covers, and taps and
   typing take `expect_package`. Read from Android's window list in tests only; not yet run on the phone.
+- **App names**: "Claude" opened the regular Claude app when Claude Duet was meant. `open-app` and
+  `expect_package` now take names ("Duet" is Claude Duet), from `[apps]` in config.toml and the names
+  on the home screen. The helper that reads those names hasn't run on the phone yet; until it has,
+  `[apps]` names and packages are what's tested.
 
 On a Linux machine:
 
@@ -190,7 +194,7 @@ On a Linux machine:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 99 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 107 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
@@ -203,7 +207,8 @@ On a Linux machine:
   restarted, a round that comes minutes late is logged as the phone pausing Termux and fails
   `doctor`), XOS's freezer (turned off and read back, kept off by the watchdog, only on XOS, an
   unchecked Usf version, a refused call, the helper checked against its source), taps refused under a notification and typing refused
-  when another app took over, boot start, the named tunnel
+  when another app took over, app names (set names, home-screen names, candidates instead of a guess,
+  no adb), Termux terminals only while turned on, boot start, the named tunnel
   touching only its own hostname, its dashboard token kept owner-only and never shown,
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
@@ -213,7 +218,8 @@ On a Linux machine:
 Not tested on a phone yet: the wake word (whether Termux's pip accepts the Android wheels,
 microphone access through PulseAudio, opening Claude Duet from the background), battery
 drain, whether Claude Code runs under `--isolated`, finding adb's port by mDNS, the
-notification buttons, a restart with XOS's freezer kept off, and long screen-off periods.
+notification buttons, a restart with XOS's freezer kept off, long screen-off periods, the helper
+that reads app names, and a Termux terminal.
 
 ## Sources
 

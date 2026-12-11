@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -310,6 +311,25 @@ def typing_state() -> tuple[str | None, bool | None]:
         return None, None
     m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([\w.]+)/", out)
     return (m[1] if m else None), ("mInputShown=true" in out if "mInputShown=" in out else None)
+
+
+HELPER_DIR = "/data/local/tmp/phone-kit"  # only the shell user can read it
+
+
+def run_dex(dex: Path, sha256: str, main: str, *args: str, timeout: float = 30) -> str:
+    """Run a helper class from one of the kit's .dex files (bridge/android) as Android's shell user, after
+    checking it is the one built from its source, and copying it over when the phone's copy differs."""
+    if hashlib.sha256(dex.read_bytes()).hexdigest() != sha256:
+        raise PhoneError(f"{dex} doesn't match its checksum. Update the kit again before using it.")
+    remote = f"{HELPER_DIR}/{dex.name}"
+    have = Adb.shell("sh", "-c", f"mkdir -p {HELPER_DIR} && chmod 700 {HELPER_DIR} && "
+                     f"sha256sum {remote} 2>/dev/null; true", timeout=15)
+    if sha256 not in have:
+        Adb.shell("rm", "-f", remote)
+        Adb.push(dex, remote)
+        Adb.shell("chmod", "400", remote)  # code that gets loaded stays read-only
+    return Adb.shell("sh", "-c", f"CLASSPATH={remote} app_process /system/bin {shlex.join([main, *args])}",
+                     timeout=timeout)
 
 
 # ---------- Android intents and packages through Termux's own am/pm ----------
