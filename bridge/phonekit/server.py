@@ -8,6 +8,7 @@ from __future__ import annotations
 import html
 import json
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -75,8 +76,9 @@ class Handler(BaseHTTPRequestHandler):
         return super().parse_request()
 
     def log_message(self, format: str, *args: Any) -> None:
+        why = f" {self.__dict__.pop('_why')}" if "_why" in self.__dict__ else ""
         line = f"{self.log_date_time_string()} {self.ip()} {self.command} {urlsplit(self.path).path} " \
-               f"{args[1] if len(args) > 1 else ''}\n"  # never the query string: codes travel there
+               f"{args[1] if len(args) > 1 else ''}{why}\n"  # never the query string: codes travel there
         with _log_lock, LOG.open("a") as f:
             f.write(line)
 
@@ -203,11 +205,19 @@ class Handler(BaseHTTPRequestHandler):
                              {"WWW-Authenticate": f'Bearer resource_metadata="{meta}", scope="phone"'})
         version = self.headers.get("MCP-Protocol-Version")
         if version and version not in mcp.VERSIONS:
+            self._why = f"(protocol version {version[:20]})"
             return self.json(400, {"error": f"Unsupported MCP-Protocol-Version {version}"})
         raw = self.body()
         if raw is None:
             return self.send(413)
-        status, out = mcp.handle(raw)
+        try:
+            status, out = mcp.handle(raw)
+        except Exception:  # a broken tool must still answer, or the tunnel reports Bad Gateway
+            with _log_lock, (BRIDGE / "serve.log").open("a") as f:
+                f.write(traceback.format_exc())
+            status, out = 200, mcp.internal_error(raw)
+        if status == 400 and out:
+            self._why = f"({out['error']['message'][:60]})"
         if out is None:
             self.send(status)
         else:

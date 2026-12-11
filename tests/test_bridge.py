@@ -8,11 +8,13 @@ guards, not real phone behaviour.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import http.client
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -85,7 +87,9 @@ elif "dumpsys window" in cmd:
                'exit 0',
     "termux-battery-status": '#!/bin/sh\necho \'{"percentage": 81, "status": "DISCHARGING", '
                              '"temperature": 33.4, "plugged": "UNPLUGGED"}\'',
-    "termux-notification": '#!/bin/sh\necho "notify $*" >> "$CALLS"',
+    # With notify_hang, it stalls like termux-api when the app doesn't answer, with a helper holding the pipes.
+    "termux-notification": '#!/bin/sh\necho "notify $*" >> "$CALLS"\n'
+                           '[ -f "$FAKE_T/notify_hang" ] && { sleep 300 & wait; }\nexit 0',
     "termux-notification-remove": '#!/bin/sh\necho "notify-remove $*" >> "$CALLS"',
     "am": '#!/bin/sh\necho "am $*" >> "$CALLS"\necho "Starting: Intent"',
     "pm": '#!/bin/sh\nprintf "package:com.android.chrome\\npackage:com.whatsapp\\npackage:com.mybank.app\\n'
@@ -152,6 +156,7 @@ def calls() -> str:
 
 from phonekit import __main__ as bridge_main
 from phonekit import (
+    actions,
     approvals,
     audit,
     config,
@@ -592,6 +597,46 @@ class Connector(Base):
         cli(["kill"])
         self.assertFalse(oauth.bearer_ok(f"Bearer {tok['access_token']}"))
         self.assertIn("Phone bridge switched off", calls())
+
+    def test_job_start_answers_while_the_phone_stalls(self) -> None:
+        """The tunnel gives up on slow answers (Bad Gateway): a job that needs the owner's OK must come back
+        "waiting" quickly, even when the Allow notification itself hangs, and the connection must stay usable."""
+        configure("[approvals]\nwait_seconds = 45\n")
+        (T / "notify_hang").touch()
+        self.addCleanup((T / "notify_hang").unlink)
+        with mock.patch.object(core, "MCP_MAX_WAIT", 1):
+            fixed = oauth.new_static_token()
+            conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=20)
+            self.addCleanup(conn.close)
+            head = {"Authorization": f"Bearer {fixed}", "Content-Type": "application/json"}
+
+            def rpc(method: str, params: dict) -> dict:
+                conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                                         "params": params}), head)
+                return json.loads(conn.getresponse().read())
+
+            began = time.monotonic()
+            res = rpc("tools/call", {"name": "job_start", "arguments": {"command": "echo ok; uname -m"}})
+            self.assertLess(time.monotonic() - began, 5)
+            text = res["result"]["content"][0]["text"]
+            self.assertIn("Waiting for the owner's OK", text)
+            rid = re.search(r"request ([0-9a-f]{6})", text)[1]
+            approvals.decide(rid, allow=True)
+            res = rpc("tools/call", {"name": "approval_check", "arguments": {"id": rid}})
+            self.assertIn("Started job", res["result"]["content"][0]["text"])
+            began = time.monotonic()
+            res = rpc("tools/call", {"name": "overview", "arguments": {}})  # still answers after the stall
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertIn("Battery: 81%", res["result"]["content"][0]["text"])
+
+    def test_a_crashing_tool_still_answers(self) -> None:
+        fixed = oauth.new_static_token()
+        broken = dataclasses.replace(actions.REGISTRY["status"], fn=mock.Mock(side_effect=RuntimeError("boom")))
+        with mock.patch.dict(actions.REGISTRY, status=broken):
+            s, _, b = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                              "params": {"name": "status", "arguments": {}}}, fixed)
+        self.assertEqual((s, b["id"], b["error"]["code"]), (200, 7, -32603))
+        self.assertIn("RuntimeError: boom", (config.BRIDGE / "serve.log").read_text())
 
     def test_fixed_token_origin_and_rate_limit(self) -> None:
         fixed = oauth.new_static_token()

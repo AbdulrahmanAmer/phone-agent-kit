@@ -50,7 +50,7 @@ command it runs. Change any level in `~/.phone-kit/bridge/config.toml` (allow, a
 then `phone-bridge stop && phone-bridge start`. `phone-bridge policy` shows what is set.
 
 - **ask** means the phone shows a notification, "Claude asks: …", with **Allow** and
-  **Deny**. Nothing happens until you press Allow. If you take longer than 45 seconds, Claude
+  **Deny**. Nothing happens until you press Allow. If you take longer than 10 seconds, Claude
   is told it's waiting and can check again later with `approval_check`. Requests expire
   after 5 minutes and run at most once.
 - **Blocked apps.** While a banking, wallet, payment, crypto, authenticator or password app

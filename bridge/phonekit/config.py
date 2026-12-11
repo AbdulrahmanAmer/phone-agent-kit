@@ -40,7 +40,7 @@ DEFAULTS: dict[str, Any] = {
         ],
         "screenshot_keep_hours": 24,
     },
-    "approvals": {"wait_seconds": 45, "expire_seconds": 300},
+    "approvals": {"wait_seconds": 10, "expire_seconds": 300},
     "sandbox": {"isolated": True},
 }
 

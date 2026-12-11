@@ -9,6 +9,8 @@ from .actions import REGISTRY, Action, Param, Result, action, blocked
 from .config import Channel, level, settings
 from .system import PhoneError
 
+MCP_MAX_WAIT = 10  # seconds a connector call may wait for the owner's Allow
+
 
 def visible(via: Channel) -> list[Action]:
     """Actions this channel may call at all; the rest are hidden from it."""
@@ -41,7 +43,10 @@ def call(via: Channel, name: str, args: dict[str, Any] | None = None, *, approve
                                       "passwords). Nothing was read or pressed.", code=1))
     if lvl == "ask" and not act.readonly and not approved:
         req = approvals.ask(via, act.name, args, act.summary(args))
-        req = approvals.wait(req.id, settings()["approvals"]["wait_seconds"]) or req
+        wait = settings()["approvals"]["wait_seconds"]
+        if via == "mcp":  # the connector's request passes through the tunnel, which won't hold it open long
+            wait = min(wait, MCP_MAX_WAIT)
+        req = approvals.wait(req.id, wait) or req
         match req.state:
             case "approved" if approvals.consume(req.id):
                 pass

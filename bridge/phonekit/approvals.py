@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
@@ -59,9 +60,10 @@ def load(rid: str) -> Request | None:
 def ask(via: str, action: str, args: dict[str, Any], summary: str) -> Request:
     req = Request(id=secrets.token_hex(3), via=via, action=action, args=args, summary=summary)
     req.save()
-    system.notify(f"pk-ok-{req.id}", f"Claude asks: {summary}", f"Request {req.id} from {via}. Allow it?",
-                  buttons=(("Allow", system.bridge_cmd("approve", req.id)),
-                           ("Deny", system.bridge_cmd("deny", req.id))))
+    threading.Thread(target=system.notify, name=f"ok-{req.id}",  # posting it never holds up the call
+                     args=(f"pk-ok-{req.id}", f"Claude asks: {summary}", f"Request {req.id} from {via}. Allow it?"),
+                     kwargs={"buttons": (("Allow", system.bridge_cmd("approve", req.id)),
+                                         ("Deny", system.bridge_cmd("deny", req.id)))}).start()
     return req
 
 

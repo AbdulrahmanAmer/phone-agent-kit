@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -25,14 +27,21 @@ class PhoneError(RuntimeError):
 def run(*cmd: str, timeout: float = 20, binary: bool = False, check: bool = True) -> str | bytes:
     if shutil.which(cmd[0]) is None:
         raise PhoneError(f"`{cmd[0]}` isn't installed. Run: phone-bridge check")
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, text=not binary, check=False)
-    except subprocess.TimeoutExpired as e:
-        raise PhoneError(f"`{cmd[0]}` took longer than {timeout:.0f} s") from e
+    # Its own process group, so a timeout also ends helpers (like termux-api's) that would hold the pipes open.
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=not binary, start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.communicate(timeout=2)
+            raise PhoneError(f"`{cmd[0]}` took longer than {timeout:.0f} s") from e
     if check and p.returncode:
-        err = p.stderr if isinstance(p.stderr, str) else p.stderr.decode(errors="replace")
+        err = err if isinstance(err, str) else err.decode(errors="replace")
         raise PhoneError(f"`{' '.join(cmd[:3])}` failed: {err.strip()[:300] or f'exit {p.returncode}'}")
-    return p.stdout
+    return out
 
 
 def has(tool: str) -> bool:
@@ -198,7 +207,8 @@ def notify(nid: str, title: str, text: str, *, buttons: tuple[tuple[str, str], .
         cmd += [f"--button{i}", label, f"--button{i}-action", action]
     if open_duet and (pkg := duet_package()):
         cmd += ["--action", f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {pkg}"]
-    run(*cmd, timeout=10, check=False)
+    with contextlib.suppress(PhoneError):  # a notice that can't be shown must never break the call
+        run(*cmd, timeout=10, check=False)
 
 
 def bridge_cmd(*args: str) -> str:

@@ -37,7 +37,7 @@ blocked_apps = ["*bank*", "*wallet*", "*pay*", "*money*", "*crypto*", "*authenti
 screenshot_keep_hours = 24
 
 [approvals]
-wait_seconds = 45      # how long a call waits for your Allow before it says "waiting"
+wait_seconds = 10      # how long a call waits for your Allow before it says "waiting" (connector: 10 at most)
 expire_seconds = 300   # an unanswered request expires after this
 
 [sandbox]

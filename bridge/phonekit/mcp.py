@@ -54,6 +54,14 @@ def call_tool(params: dict[str, Any]) -> dict[str, Any]:
     return {"content": content, "isError": res.code == 1}
 
 
+def internal_error(body: bytes) -> dict[str, Any]:
+    try:
+        rid = json.loads(body).get("id")
+    except (ValueError, AttributeError):
+        rid = None
+    return _err(rid, -32603, "The bridge hit an error running that. Details are in ~/.phone-kit/bridge/serve.log.")
+
+
 def handle(body: bytes) -> tuple[int, dict[str, Any] | None]:
     """One JSON-RPC message in, (HTTP status, JSON body or None) out."""
     try:
