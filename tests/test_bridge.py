@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -550,6 +551,31 @@ class Connector(Base):
         s, _, again = self.post_form("/token", refresh)
         self.assertEqual(json.loads(again)["error"], "invalid_grant")  # rotated: the old one is spent
         self.assertTrue(oauth.bearer_ok(f"Bearer {json.loads(new)['access_token']}"))
+
+    def test_shared_connection_stays_in_step(self) -> None:
+        """cloudflared reuses one connection for many visitors, like here: a refused MCP call with a
+        body, then the owner's code on the consent page. An unread body broke the second request."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=20)
+        try:
+            ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            conn.request("POST", "/mcp", ping, {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 401)
+            conn.request("POST", "/nowhere", "x" * 50, {"Content-Type": "text/plain"})
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 404)
+            conn.request("POST", "/register", json.dumps({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]}),
+                         {"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, encode_chunked=True)
+            r = conn.getresponse()
+            self.assertEqual(r.status, 201, r.read())
+            conn.request("GET", "/.well-known/oauth-authorization-server")
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+        finally:
+            conn.close()
 
     def test_pairing_code_locks_after_five_wrong_tries(self) -> None:
         code = oauth.new_pairing_code()

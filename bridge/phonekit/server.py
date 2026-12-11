@@ -70,6 +70,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     # ---------- plumbing ----------
+    def parse_request(self) -> bool:
+        self.__dict__.pop("_body", None)  # one handler serves every request on a kept-alive connection
+        return super().parse_request()
+
     def log_message(self, format: str, *args: Any) -> None:
         line = f"{self.log_date_time_string()} {self.ip()} {self.command} {urlsplit(self.path).path} " \
                f"{args[1] if len(args) > 1 else ''}\n"  # never the query string: codes travel there
@@ -81,6 +85,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, status: int, body: bytes = b"", ctype: str = "application/json",
              headers: dict[str, str] | None = None) -> None:
+        self.body()  # drain whatever the route didn't read, so the next request starts cleanly
         self.send_response(status)
         for k, v in {"Content-Type": ctype, "Content-Length": str(len(body)), "Cache-Control": "no-store",
                      "X-Content-Type-Options": "nosniff", **(headers or {})}.items():
@@ -93,8 +98,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send(status, json.dumps(data).encode(), headers=headers)
 
     def body(self) -> bytes | None:
+        """The request body, read once. None if it's too big or malformed.
+
+        Every request's body must be read before answering: cloudflared reuses one connection for
+        many visitors, and unread bytes would be taken for the next request on it.
+        """
+        if not hasattr(self, "_body"):
+            try:
+                self._body = self._read_body()
+            except ValueError:  # a malformed chunk size
+                self._body = None
+            if self._body is None:
+                self.close_connection = True  # can't tell where this request ends
+        return self._body
+
+    def _read_body(self) -> bytes | None:
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            out = bytearray()
+            while (size := int(self.rfile.readline(64).split(b";")[0].strip() or b"0", 16)) > 0:
+                if len(out) + size > MAX_BODY:
+                    return None
+                out += self.rfile.read(size)
+                self.rfile.readline(8)  # the CRLF after each chunk
+            while self.rfile.readline(1024).strip():  # trailers, then the closing blank line
+                pass
+            return bytes(out)
         try:
-            n = int(self.headers.get("Content-Length", "0"))
+            n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return None
         return self.rfile.read(n) if 0 <= n <= MAX_BODY else None
