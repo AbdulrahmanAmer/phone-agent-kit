@@ -17,6 +17,7 @@ STATE = Path(os.environ.get("PK_STATE_DIR") or Path.home() / ".phone-kit")
 BRIDGE = STATE / "bridge"
 JOBS = STATE / "jobs"
 CONFIG_FILE = BRIDGE / "config.toml"
+ASK_OFF = BRIDGE / "approvals-off"  # set by `phone-bridge approvals off`: "ask" acts as "allow"
 SYSROOT = os.environ.get("PK_SYSROOT", "")  # test hook: fake /sys and /proc
 
 DISTRO = "ubuntu"
@@ -65,7 +66,8 @@ def settings() -> dict[str, Any]:
 
 
 def level(channel: Channel, kind: str) -> Level:
-    return settings()[channel][kind]
+    lvl = settings()[channel][kind]
+    return "allow" if lvl == "ask" and ASK_OFF.exists() else lvl
 
 
 def rootfs() -> Path | None:

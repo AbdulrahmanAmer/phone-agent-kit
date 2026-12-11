@@ -55,6 +55,9 @@ then `phone-bridge stop && phone-bridge start`. `phone-bridge policy` shows what
   after 5 minutes and run at most once.
   If tapping Allow does nothing, run `phone-bridge approve ID` in Termux (the ID is in the
   notification), and see `~/.phone-kit/bridge/buttons.log` for what the button ran.
+  To stop being asked at all, run `phone-bridge approvals off`: every "ask" then runs at once,
+  a quiet notification shows the latest action, and `phone-bridge log` lists them. "deny",
+  blocked apps and the kill switch still hold. `phone-bridge approvals on` brings the step back.
 - **Blocked apps.** While a banking, wallet, payment, crypto, authenticator or password app
   is in front, screenshots, reading the screen, taps and typing are refused, and
   `open-app` refuses to open one. The list is in `config.toml` under `[privacy]`.
@@ -114,6 +117,7 @@ phone-bridge kill                kill switch: tunnel, bridge and Claude Code ses
                                  every connected app signed out, waiting requests denied
 phone-bridge status | check | policy | log [N] | pending
 phone-bridge approve ID | deny ID        what the notification buttons run
+phone-bridge approvals [on|off]         off: "ask" runs without asking (deny and blocked apps hold)
 phone-bridge pair                new pairing code for the connector
 phone-bridge token new | off     fixed token for apps that send a header
 phone-bridge call ACTION ...     run an action yourself

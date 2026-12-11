@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from . import approvals, audit, system
 from .actions import REGISTRY, Action, Param, Result, action, blocked
-from .config import Channel, level, settings
+from .config import ASK_OFF, Channel, level, settings
 from .system import PhoneError
 
 MCP_MAX_WAIT = 10  # seconds a connector call may wait for the owner's Allow
@@ -63,7 +64,15 @@ def call(via: Channel, name: str, args: dict[str, Any] | None = None, *, approve
     except (PhoneError, ValueError, OSError) as e:
         return done("error", Result(str(e), code=1))
     res = res if isinstance(res, Result) else Result(res)
+    if not act.readonly and settings()[via][act.kind] == "ask" and ASK_OFF.exists():
+        _show_activity(act.summary(args))
     return done("ok" if res.code != 1 else "error", res)
+
+
+def _show_activity(summary: str) -> None:
+    """With approvals off, one quiet notification, replaced each time, shows the latest action."""
+    threading.Thread(target=system.notify, args=("pk-activity", "Claude ran", summary),
+                     kwargs={"vibrate": False, "quiet": True}).start()
 
 
 @action("approval_check", "read", "Check an OK request",

@@ -24,7 +24,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from . import approvals, audit, claude_session, core, jobs, oauth, sandboxfs, spool, system, tunnel
-from .config import BRIDGE, CONFIG_FILE, KINDS, SANDBOX, private_dir, settings
+from .config import ASK_OFF, BRIDGE, CONFIG_FILE, KINDS, SANDBOX, level, private_dir, settings
 from .server import base_url, make_server
 
 PID, LOG = BRIDGE / "serve.pid", BRIDGE / "serve.log"
@@ -231,6 +231,23 @@ def cmd_pair(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_approvals(a: argparse.Namespace) -> int:
+    """The owner's switch for the Allow step. Off: "ask" acts as "allow"; "deny" and blocked apps still hold."""
+    if a.state:
+        private_dir(BRIDGE)
+        if a.state == "off":
+            ASK_OFF.touch()
+        else:
+            ASK_OFF.unlink(missing_ok=True)
+        audit.record("owner", "approvals", {"state": a.state}, "ok")
+    if ASK_OFF.exists():
+        print("Approvals are off: Claude's actions run without asking. A quiet notification shows the "
+              "latest one, and `phone-bridge log` lists them all. Turn back on: phone-bridge approvals on")
+    else:
+        print("Approvals are on: changes wait for your Allow on the phone.")
+    return 0
+
+
 def cmd_decide(a: argparse.Namespace) -> int:
     req = approvals.decide(a.id, allow=a.cmd == "approve")
     if req is None:
@@ -266,7 +283,9 @@ def cmd_policy(_: argparse.Namespace) -> int:
     cfg = settings()
     print(f"{'kind':8} {'local':6} connector   (edit {CONFIG_FILE})")
     for k in KINDS:
-        print(f"{k:8} {cfg['local'][k]:6} {cfg['mcp'][k]}")
+        print(f"{k:8} {level('local', k):6} {level('mcp', k)}")
+    if ASK_OFF.exists():
+        print("Approvals are off: every \"ask\" runs without asking. Turn back on: phone-bridge approvals on")
     print("Blocked apps:", ", ".join(cfg["privacy"]["blocked_apps"]))
     return 0
 
@@ -319,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn in (("stop", cmd_stop), ("kill", cmd_kill), ("status", cmd_status), ("check", cmd_check),
                      ("pair", cmd_pair), ("pending", cmd_pending), ("policy", cmd_policy)):
         sub.add_parser(name).set_defaults(fn=fn)
+    ap = sub.add_parser("approvals")
+    ap.add_argument("state", nargs="?", choices=("on", "off"))
+    ap.set_defaults(fn=cmd_approvals)
     for name in ("approve", "deny"):
         d = sub.add_parser(name)
         d.add_argument("id")

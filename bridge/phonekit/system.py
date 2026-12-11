@@ -215,12 +215,12 @@ def duet_package() -> str | None:
 
 # ---------- notifications to the owner ----------
 def notify(nid: str, title: str, text: str, *, buttons: tuple[tuple[str, str], ...] = (),
-           open_duet: bool = False, vibrate: bool = True) -> None:
+           open_duet: bool = False, vibrate: bool = True, quiet: bool = False) -> None:
     """Post a phone notification. Text must hold no secrets: it shows on the lock screen."""
     if not has("termux-notification"):
         return
     cmd = ["termux-notification", "--id", nid, "--title", title, "--content", text,
-           "--group", "phone-agent-kit", "--priority", "high"]
+           "--group", "phone-agent-kit", "--priority", "low" if quiet else "high"]
     if vibrate:
         cmd += ["--vibrate", "200,120,200"]
     for i, (label, action) in enumerate(buttons, 1):

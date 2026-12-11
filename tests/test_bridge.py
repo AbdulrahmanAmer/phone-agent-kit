@@ -328,6 +328,29 @@ class OkStep(Base):
         self.assertEqual(approvals.load(req.id).state, "approved")
         self.assertIn(f"{req.id} Tap (x 1, y 2): approved", (config.BRIDGE / "buttons.log").read_text())
 
+    def test_approvals_off_runs_without_asking_but_keeps_the_limits(self) -> None:
+        self.addCleanup(config.ASK_OFF.unlink, missing_ok=True)
+        with redirect_stdout(io.StringIO()):
+            cli(["approvals", "off"])
+        r = core.call("mcp", "dnd", {"mode": "priority"})
+        self.assertEqual(r.code, 0, r.text)
+        self.assertIn("set_dnd priority", calls())
+        self.assertEqual(approvals.pending(), [])
+        for _ in range(50):  # the quiet activity notice is posted on its own thread
+            if "--id pk-activity" in calls():
+                break
+            time.sleep(0.05)
+        self.assertRegex(calls(), r"--id pk-activity --title Claude ran .*--priority low")
+        self.assertNotIn("Allow", calls())
+        self.assertIn("blocked list", core.call("mcp", "open_app", {"package": "com.mybank.app"}).text)
+        self.assertEqual(core.call("mcp", "claude_send", {"text": "hi"}).code, 1)  # "deny" still holds
+        self.assertIn("approvals", [e["action"] for e in audit.tail(20)])
+        with redirect_stdout(io.StringIO()) as out:
+            cli(["approvals", "on"])
+        self.assertIn("Approvals are on", out.getvalue())
+        configure("[approvals]\nwait_seconds = 0\n")
+        self.assertIn("Waiting for the owner's OK", core.call("mcp", "tap", {"x": 1, "y": 1}).text)
+
     def test_deny_does_nothing(self) -> None:
         configure("[approvals]\nwait_seconds = 5\n")
         t = self.owner(allow=False)
