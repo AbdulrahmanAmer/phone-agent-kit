@@ -92,14 +92,32 @@ reboots and a new tunnel all keep it. Only one DNS record is added, for the host
 the domain's other records, like its websites, aren't touched, and the setup stops if that
 hostname already has a record.
 
+There are two ways to set it up. Both use HTTP/2, the watchdog and boot start the same way.
+
+**Made in the dashboard (no sign-in on the phone).** Use this if `cloudflared tunnel login`
+times out or never downloads its file.
+
+1. In the Cloudflare dashboard, open **Networking > Tunnels** (older accounts: **Zero Trust >
+   Networks > Tunnels**), press **Create a tunnel**, name it `phone-kit`, press **Create Tunnel**.
+2. On the install page, copy the install command. The token is the long text in it that starts
+   with `eyJ`. Don't run that command on the phone.
+3. Open the tunnel's **Routes** tab, **Add route > Published application**: subdomain `phone`,
+   your domain, service URL `http://localhost:8765`, then **Add route**.
+4. On the phone: `phone-bridge named phone.example.com --token`, and paste the token (or the
+   whole command) when asked. Nothing shows while you paste. It's kept owner-only in
+   `~/.phone-kit/bridge/tunnel.token`, handed to cloudflared in its environment, and never
+   printed or logged.
+
+**Made from the phone (cert sign-in).**
+
 1. Once, sign in to Cloudflare: `cloudflared tunnel login`. Open the link it prints, pick the
    domain, press **Authorize**.
-2. `phone-bridge named phone.example.com` creates the tunnel `phone-kit`, adds the one record and
-   sets `[server] tunnel = "named"`.
-3. `phone-bridge stop; phone-bridge start --mcp`, then add the connector with
-   `https://phone.example.com/mcp` one last time.
+2. `phone-bridge named phone.example.com` creates the tunnel `phone-kit` and adds the one record.
 
-`phone-bridge named off` goes back to quick tunnels.
+Then for either: `phone-bridge stop; phone-bridge start --mcp`, and add the connector with
+`https://phone.example.com/mcp` one last time.
+
+`phone-bridge named off` goes back to quick tunnels and deletes a saved token.
 
 **Optional extra lock: Cloudflare Access.** The connector already needs your pairing code and its
 own sign-in. To also ask for your email code, make a self-hosted Access application for

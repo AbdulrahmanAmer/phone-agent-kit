@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import signal
 import subprocess
@@ -202,15 +203,29 @@ def cmd_retunnel(_: argparse.Namespace) -> int:
 
 
 def cmd_named(a: argparse.Namespace) -> int:
-    """One-time: a named tunnel on one hostname of the owner's own domain, so the address never changes."""
+    """One-time: a named tunnel on one hostname of the owner's own domain, so the address never changes.
+
+    --token: the tunnel was made in the Cloudflare dashboard; its token is read without echo and kept
+    owner-only. Without it: the cert way (`cloudflared tunnel login` first) makes the tunnel and route here.
+    """
     if a.hostname == "off":
+        tunnel.forget_token()
         set_server(tunnel="quick")
         print("Back to a quick tunnel (new address each start). Restart: phone-bridge stop; phone-bridge start --mcp")
         return 0
-    url = tunnel.setup_named(a.hostname)
-    set_server(tunnel="named", tunnel_name="phone-kit", public_url=url, mcp=True)
-    print(f"Named tunnel ready on {url}: one DNS record for that hostname, nothing else on the domain changed.\n"
-          "Start it: phone-bridge stop; phone-bridge start --mcp   (the address stays the same from now on)")
+    if a.token:
+        host = tunnel.hostname(a.hostname)
+        prompt = "Paste the tunnel token (or the whole install command), then Enter. It won't show: "
+        tunnel.save_token(getpass.getpass(prompt) if sys.stdin.isatty() else sys.stdin.readline())
+        url = f"https://{host}"
+        set_server(tunnel="named", tunnel_name="", public_url=url, mcp=True)
+        where = f"Token saved (owner-only). {url} works once the dashboard routes it to http://localhost:8765."
+    else:
+        url = tunnel.setup_named(a.hostname)
+        tunnel.forget_token()
+        set_server(tunnel="named", tunnel_name="phone-kit", public_url=url, mcp=True)
+        where = f"Named tunnel ready on {url}: one DNS record for that hostname, nothing else on the domain changed."
+    print(f"{where}\nStart it: phone-bridge stop; phone-bridge start --mcp   (the address stays the same from now on)")
     return 0
 
 
@@ -529,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_parser(name).set_defaults(fn=fn)
     nm = sub.add_parser("named")
     nm.add_argument("hostname", help="e.g. phone.example.com, or off")
+    nm.add_argument("--token", action="store_true", help="the tunnel was made in the Cloudflare dashboard")
     nm.set_defaults(fn=cmd_named)
     bt = sub.add_parser("boot")
     bt.add_argument("state", choices=("on", "off"))

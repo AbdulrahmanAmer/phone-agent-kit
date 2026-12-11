@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -167,7 +168,7 @@ case "$1" in
 esac
 """,
     "cloudflared": """#!/bin/bash
-echo "cloudflared $*" >> "$CALLS"
+echo "cloudflared $*${TUNNEL_TOKEN:+ [token in env: ${#TUNNEL_TOKEN} chars]}" >> "$CALLS"
 case "$2" in
   list) echo '[]'; exit 0 ;;
   create) exit 0 ;;
@@ -1075,6 +1076,55 @@ class NamedTunnel(Base):
         (self.home / ".cloudflared/cert.pem").write_text("x")
         with mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(self.named("example.com; rm -rf ~")[0], 1)
+
+
+class TokenTunnel(Base):
+    """The dashboard way: no cloudflared sign-in on the phone, the token kept owner-only and never shown."""
+
+    SECRET = base64.b64encode(json.dumps({"a": "acct" * 8, "t": "tunnel-id" * 4, "s": "c2VjcmV0" * 6}).encode()).decode()
+
+    def setUp(self) -> None:
+        super().setUp()
+        tunnel.forget_token()
+        configure("[server]\nport = 8765\n\n[watch]\nnotify_after = 5\n")
+
+    def named(self, *argv: str, pasted: str = "") -> tuple[int, str, str]:
+        with mock.patch("sys.stdin", io.StringIO(pasted + "\n")), redirect_stdout(io.StringIO()) as out, \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            return cli(["named", *argv]), out.getvalue(), err.getvalue()
+
+    def test_runs_by_token_kept_private_and_never_shown(self) -> None:
+        code, out, err = self.named("phone.example.com", "--token",
+                                    pasted=f"sudo cloudflared service install {self.SECRET}")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(tunnel.TOKEN.stat().st_mode), 0o600)
+        self.assertEqual(server.base_url(), "https://phone.example.com")
+        tunnel.start("named")
+        try:
+            self.assertIn("--protocol http2 run [token in env", calls())
+            for seen in (out, err, calls(), tunnel.LOG.read_text(), config.CONFIG_FILE.read_text()):
+                self.assertNotIn(self.SECRET[:20], seen)
+        finally:
+            tunnel.stop()
+        self.assertEqual(self.named("off")[0], 0)
+        self.assertFalse(tunnel.TOKEN.exists())
+
+    def test_rejects_what_isnt_a_token_without_repeating_it(self) -> None:
+        code, _, err = self.named("phone.example.com", "--token", pasted="eyJnot-a-real-token-but-long-enough-to-look-like-one")
+        self.assertEqual(code, 1)
+        self.assertNotIn("eyJnot", err)
+        self.assertFalse(tunnel.TOKEN.exists())
+        self.assertEqual(config.settings()["server"]["tunnel"], "quick")
+
+    def test_a_restart_by_the_watchdog_uses_the_token_too(self) -> None:
+        self.assertEqual(self.named("phone.example.com", "--token", pasted=self.SECRET)[0], 0)
+        tunnel.start(config.settings()["server"]["tunnel"])
+        try:
+            tunnel.stop()
+            tunnel.start("named")
+            self.assertEqual(calls().count("[token in env"), 2)
+        finally:
+            tunnel.stop()
 
 
 class Daemon(Base):

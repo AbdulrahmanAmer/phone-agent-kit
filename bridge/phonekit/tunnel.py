@@ -6,6 +6,7 @@ named: your own Cloudflare tunnel and hostname, so the connector address never c
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from .config import BRIDGE, private_dir, settings
 from .system import PhoneError, has, run
 
 PID, URL_FILE, LOG = BRIDGE / "tunnel.pid", BRIDGE / "public_url", BRIDGE / "tunnel.log"
+TOKEN = BRIDGE / "tunnel.token"  # a dashboard-made tunnel's token: owner-only, never printed or logged
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 REGISTERED = "Registered tunnel connection"  # cloudflared logs this once Cloudflare can route to it
 
@@ -43,16 +45,14 @@ def start(mode: str, wait: float = 30) -> str:
     base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"]]
     match mode:
         case "quick":
-            cmd = [*base, "--url", f"http://127.0.0.1:{cfg['port']}"]
+            cmd, env = [*base, "--url", f"http://127.0.0.1:{cfg['port']}"], {}
         case "named":
-            if not (cfg["tunnel_name"] and cfg["public_url"]):
-                raise PhoneError("No named tunnel set up yet. Run once: phone-bridge named phone.YOUR-DOMAIN")
-            cmd = [*base, "run", "--url", f"http://127.0.0.1:{cfg['port']}", cfg["tunnel_name"]]
+            cmd, env = _named_cmd(base, cfg)
         case _:
             raise ValueError(f"Unknown tunnel {mode}")
     with LOG.open("wb") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
+                                start_new_session=True, env={**os.environ, **env})
     PID.write_text(str(proc.pid))
     # A quick address shows up before Cloudflare can route to it; until then it answers with an error.
     deadline = time.monotonic() + wait
@@ -69,6 +69,18 @@ def start(mode: str, wait: float = 30) -> str:
         time.sleep(0.5)
     stop()
     raise PhoneError(f"The tunnel didn't connect to Cloudflare. See {LOG}")
+
+
+def _named_cmd(base: list[str], cfg: dict) -> tuple[list[str], dict[str, str]]:
+    """A dashboard-made tunnel runs by its token, passed in the environment so it never shows in the
+    process list; its route lives in the dashboard. A cert-made one runs by name, routed to the bridge here."""
+    if not cfg["public_url"]:
+        raise PhoneError("No named tunnel set up yet. Run once: phone-bridge named phone.YOUR-DOMAIN [--token]")
+    if TOKEN.is_file():
+        return [*base, "run"], {"TUNNEL_TOKEN": TOKEN.read_text().strip()}
+    if cfg["tunnel_name"]:
+        return [*base, "run", "--url", f"http://127.0.0.1:{cfg['port']}", cfg["tunnel_name"]], {}
+    raise PhoneError("The named tunnel has no token or name. Run again: phone-bridge named phone.YOUR-DOMAIN --token")
 
 
 def connections() -> int:
@@ -91,24 +103,53 @@ def stop() -> bool:
 
 # ---------- one-time setup of a named tunnel on the owner's own domain ----------
 HOSTNAME = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+TOKEN_TEXT = re.compile(r"eyJ[A-Za-z0-9+/_-]{40,}={0,2}")  # base64 of {"a":..., "t":..., "s":...}
 
 
-def setup_named(hostname: str, name: str = "phone-kit") -> str:
-    """Create (or reuse) the tunnel and point ONE hostname at it. Returns its https address.
+def hostname(text: str) -> str:
+    host = text.lower().strip().removeprefix("https://").rstrip("/")
+    if not HOSTNAME.fullmatch(host):
+        raise PhoneError(f"{host!r} isn't a hostname. Use one like phone.example.com")
+    return host
+
+
+def setup_named(host: str, name: str = "phone-kit") -> str:
+    """Cert way: create (or reuse) the tunnel and point ONE hostname at it. Returns its https address.
 
     `route dns` adds a single CNAME for that hostname and refuses if a record already exists there,
     so the domain's other records (its websites) are never touched.
     """
-    hostname = hostname.lower().strip().removeprefix("https://").rstrip("/")
-    if not HOSTNAME.fullmatch(hostname):
-        raise PhoneError(f"{hostname!r} isn't a hostname. Use one like phone.example.com")
+    host = hostname(host)
     if not has("cloudflared"):
         raise PhoneError("cloudflared isn't installed. Run: pkg install cloudflared")
     if not (Path.home() / ".cloudflared/cert.pem").is_file():
-        raise PhoneError("Sign in to Cloudflare first, once: cloudflared tunnel login  (open the link it prints,"
-                         " pick the domain, Authorize)")
+        raise PhoneError("Sign in to Cloudflare first, once: cloudflared tunnel login  (open the link it prints, "
+                         "pick the domain, Authorize). If that fails, make the tunnel in the dashboard "
+                         "and use --token")
     tunnels = json.loads(run("cloudflared", "tunnel", "list", "--output", "json", timeout=60) or "[]")
     if not any(t.get("name") == name for t in tunnels or []):
         run("cloudflared", "tunnel", "create", name, timeout=60)
-    run("cloudflared", "tunnel", "route", "dns", name, hostname, timeout=60)
-    return f"https://{hostname}"
+    run("cloudflared", "tunnel", "route", "dns", name, host, timeout=60)
+    return f"https://{host}"
+
+
+def save_token(pasted: str) -> None:
+    """Token way: keep a dashboard-made tunnel's token, owner-only. Takes the bare token or the whole
+    install command it came in. Error messages never repeat what was pasted."""
+    m = TOKEN_TEXT.search(pasted)
+    try:
+        raw = m[0].translate(str.maketrans("-_", "+/")) if m else ""  # either base64 alphabet
+        fields = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True)) if raw else {}
+    except (ValueError, TypeError):
+        fields = {}
+    if not {"a", "t", "s"} <= set(fields):
+        raise PhoneError("That isn't a tunnel token. In the dashboard's install command, copy the long text "
+                         "that starts with eyJ (or paste the whole command).")
+    private_dir(BRIDGE)
+    fd = os.open(TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(m[0])
+
+
+def forget_token() -> None:
+    TOKEN.unlink(missing_ok=True)
