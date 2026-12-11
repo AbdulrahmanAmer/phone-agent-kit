@@ -148,6 +148,7 @@ def calls() -> str:
     return LOG.read_text() if LOG.exists() else ""
 
 
+from phonekit import __main__ as bridge_main
 from phonekit import (
     approvals,
     audit,
@@ -600,6 +601,31 @@ class Tunnel(Base):
         with self.assertRaises(PhoneError):
             tunnel.start("named")
 
+
+class Daemon(Base):
+    def test_stop_then_start_right_away(self) -> None:
+        self.assertEqual(cli(["start"]), 0)
+        try:
+            self.assertEqual(cli(["stop"]), 0)
+            self.assertEqual(cli(["start"]), 0, "start after stop must not say it's still running")
+        finally:
+            cli(["stop"])
+        self.assertFalse(bridge_main.PID.exists())
+
+    def test_reused_pid_is_not_the_bridge(self) -> None:
+        bridge_main.PID.write_text(str(os.getpid()))
+        self.assertIsNone(bridge_main._pid())
+
+    def test_stuck_daemon_is_forced(self) -> None:
+        ignore_term = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+        stuck = subprocess.Popen([sys.executable, "-c", ignore_term, "phonekit", "serve"])
+        try:
+            time.sleep(0.3)
+            bridge_main.PID.write_text(str(stuck.pid))
+            self.assertTrue(bridge_main._stop_daemon(grace=0.5))
+            self.assertIsNotNone(stuck.wait(timeout=5))
+        finally:
+            stuck.kill()
 
 
 class AdbDiscovery(Base):

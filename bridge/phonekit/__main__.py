@@ -29,12 +29,30 @@ PID, LOG = BRIDGE / "serve.pid", BRIDGE / "serve.log"
 
 
 def _pid() -> int | None:
+    """The bridge daemon's pid, or None. A reused pid that isn't the bridge doesn't count."""
     try:
         pid = int(PID.read_text())
-        os.kill(pid, 0)
-        return pid
-    except (FileNotFoundError, ValueError, ProcessLookupError):
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
         return None
+    return pid if b"phonekit" in argv and b"serve" in argv else None
+
+
+def _stop_daemon(grace: float = 10) -> bool:
+    """Stop the daemon and wait until it's gone, forcing it after `grace` seconds."""
+    if not (pid := _pid()):
+        PID.unlink(missing_ok=True)
+        return False
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
+        with suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        deadline = time.monotonic() + wait
+        while _pid() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if not _pid():
+            break
+    PID.unlink(missing_ok=True)
+    return True
 
 
 # ---------- the daemon ----------
@@ -124,19 +142,14 @@ def cmd_start(a: argparse.Namespace) -> int:
 
 def cmd_stop(_: argparse.Namespace) -> int:
     tunnel.stop()
-    if pid := _pid():
-        os.kill(pid, signal.SIGTERM)
-        print("Stopped the bridge.")
-    else:
-        print("The bridge wasn't running.")
+    print("Stopped the bridge." if _stop_daemon() else "The bridge wasn't running.")
     return 0
 
 
 def cmd_kill(_: argparse.Namespace) -> int:
     """Kill switch: cut the tunnel, stop the bridge and the Claude Code session, sign everyone out."""
     tunnel.stop()
-    if pid := _pid():
-        os.kill(pid, signal.SIGTERM)
+    _stop_daemon()
     with suppress(system.PhoneError):
         claude_session.stop()
     oauth.revoke_all()
