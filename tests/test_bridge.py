@@ -1058,6 +1058,41 @@ class Watchdog(Base):
         finally:
             (T / "ready").unlink()
 
+    def test_a_named_tunnel_whose_address_is_dead_is_restarted_though_cloudflare_counts_links(self) -> None:
+        """Half-open links: cloudflared still counts its 4 connections while the address answers 530."""
+        tunnel.stop()
+        configure("[server]\ntunnel = \"named\"\npublic_url = \"https://phone.example.com\"\n"
+                  "tunnel_name = \"phone-kit\"\n\n[watch]\nnotify_after = 3\n")
+        tunnel.start("named", wait=10)
+        self.assertTrue(wait_until(lambda: tunnel.ready() == 4))
+        pid, self.answers = tunnel.running(), [530, 530]
+        self.assertIn("(1 in a row)", self.w.tick())
+        self.assertEqual(tunnel.running(), pid, "one round can be a blip")
+        self.assertIn("tunnel restarted", self.w.tick())
+        self.assertNotEqual(tunnel.running(), pid)
+
+    def test_a_round_that_comes_minutes_late_is_logged_as_the_phone_pausing_termux(self) -> None:
+        now = [1000.0]
+        self.w.clock, self.answers = (lambda: now[0]), [200, 200, 200]
+        self.assertEqual(self.w.tick(), "ok")
+        now[0] += 60
+        self.assertEqual(self.w.tick(), "ok", "a round a minute later is on time")
+        now[0] += 600
+        self.assertIn(f"{watch.PAUSED} for 10 min", self.w.tick())
+
+    def test_doctor_fails_stays_awake_when_the_phone_paused_termux_today(self) -> None:
+        log = T / "watch.log"
+        old = "2000-01-01 00:00:00 the phone paused Termux for 9 min in the background\n"
+        log.write_text(old)
+        self.assertEqual(watch.pauses(log), 0, "only recent pauses count")
+        log.write_text(old + f"{time.strftime('%Y-%m-%d %H:%M:%S')} {watch.PAUSED} for 6 min in the background\n")
+        self.assertEqual(watch.pauses(log), 1)
+        with (mock.patch.object(bridge_main, "WATCH_LOG", log), mock.patch.object(watch, "probe", return_value=200),
+              redirect_stdout(io.StringIO()) as buf):
+            cli(["doctor"])
+        self.assertRegex(buf.getvalue(), r"FAIL  stays awake.*froze Termux in the background 1 time")
+        self.assertIn("Keep Termux running", buf.getvalue())
+
     def test_a_dead_cloudflared_started_by_the_watchdog_is_seen_as_dead(self) -> None:
         """Once the watchdog starts cloudflared it's its child: dead, it lingers as a zombie, which a
         plain kill(pid, 0) takes for alive, so the tunnel would never be restarted again."""

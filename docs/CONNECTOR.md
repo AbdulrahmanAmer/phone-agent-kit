@@ -95,7 +95,9 @@ hostname already has a record.
 There are two ways to set it up. Both use HTTP/2, the watchdog and boot start the same way.
 Because the address stays the same, the watchdog also restarts cloudflared when it keeps running
 but has had no connection to Cloudflare for 2 minutes in a row (it asks cloudflared's own status
-page on 127.0.0.1, at the port cloudflared logs when it starts). On a network that cuts long connections, that
+page on 127.0.0.1, at the port cloudflared logs when it starts), or when the public address has
+failed 2 checks in a row though cloudflared still counts its connections (links that are open on
+the phone but dead on the way). On a network that cuts long connections, that
 brings Claude's calls back within about 2 minutes instead of leaving them failing with 530.
 
 **Made in the dashboard (no sign-in on the phone).** Use this if `cloudflared tunnel login`
@@ -128,6 +130,39 @@ own sign-in. To also ask for your email code, make a self-hosted Access applicat
 `phone.example.com` with the path `authorize` **only**. Claude's servers call `/mcp`, `/token`,
 `/register` and `/.well-known/...` without a browser, so putting Access on the whole hostname would
 break the connector; `/authorize` is the one page you open in a browser while connecting.
+
+## 4. Keep Termux running
+
+Many Android phones freeze or cut the network of apps in the background to save battery. When
+that happens to Termux, the bridge, the watchdog and the tunnel all stop at once and Claude gets
+`Bad Gateway` until Termux is opened again. The watchdog notices afterwards: a round that comes
+minutes late is logged as `the phone paused Termux`, and `phone-bridge doctor` then fails
+**stays awake**. Turn these off for **Termux** (and **Termux:API**, **Termux:Boot**). Menu names
+vary by phone and system version.
+
+Every phone:
+
+- Settings → Apps → Termux → Battery → **Unrestricted** (`phone-bridge doctor` checks this).
+- Keep the Termux notification with its wake lock on: `phone-bridge start` takes it.
+- Lock Termux in the recent-apps screen so cleaning recents doesn't close it.
+
+Infinix and Tecno (XOS / HiOS), from
+[Salestrail: Infinix devices](https://intercom.help/salestrail/en/articles/10506772-infinix-devices)
+and [Don't kill my app: Tecno](https://dontkillmyapp.com/tecno):
+
+- Battery Lab (or Power Marathon) → Battery Optimization → Termux → **Unrestricted**, and turn
+  off **Power Saving Management For Apps** for Termux.
+- Apps Management → More Settings → Auto-start Management (or Phone Master / XManager →
+  Auto Start) → Termux **on**.
+- Settings → Apps → Termux → Battery Saver → **Allow Background Running**, and Other
+  Permissions → **Allow Background Launch** and **Allow Run in Background**.
+- Battery settings: turn off **Screen off sleep**, **Screen off push block**, **Sleep Mode
+  Optimization** and **Power Boost** (Power Marathon).
+
+Android's own freezer for cached apps
+([Android docs: cached apps freezer](https://source.android.com/docs/core/perf/cached-apps-freezer))
+can be switched off under Developer options → **Suspend execution for cached apps**, where the
+phone offers it. It only affects apps Android has already cached, so the settings above matter more.
 
 ## Security
 

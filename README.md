@@ -174,7 +174,7 @@ On a Linux machine, not on a phone:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 82 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 85 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
@@ -183,7 +183,9 @@ On a Linux machine, not on a phone:
   field, a dying or stuck adb shell, a dropped tunnel, many calls at once, a failing
   notification, `phone-bridge doctor`), the watchdog (a dead bridge restarts, a dead address
   is reported once and a quick tunnel is never stopped over it, a named tunnel cut off from
-  Cloudflare or a dead cloudflared it started itself is restarted), boot start, the named tunnel
+  Cloudflare, a named tunnel whose address stays dead or a dead cloudflared it started itself is
+  restarted, a round that comes minutes late is logged as the phone pausing Termux and fails
+  `doctor`), boot start, the named tunnel
   touching only its own hostname, its dashboard token kept owner-only and never shown,
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)

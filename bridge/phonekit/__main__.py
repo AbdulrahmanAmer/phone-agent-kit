@@ -361,7 +361,10 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
             raise system.PhoneError("Termux is battery-optimized; set it to Unrestricted in its app info")
         if not held and _pid():
             raise system.PhoneError("wake lock not held while the bridge runs; run: termux-wake-lock")
-        return f"wake lock {'held' if held else 'not held (the bridge takes it)'}, battery: unrestricted"
+        if paused := watch.pauses(WATCH_LOG):
+            raise system.PhoneError(f"the phone froze Termux in the background {paused} time(s) today, cutting "
+                                    "Claude off. Phone settings to change: docs/CONNECTOR.md, Keep Termux running")
+        return f"wake lock {'held' if held else 'not held (the bridge takes it)'}, battery: unrestricted, never paused"
 
     def bridge() -> str:
         if not _pid():
