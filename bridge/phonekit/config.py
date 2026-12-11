@@ -28,7 +28,9 @@ LEVELS = ("allow", "ask", "deny")
 KINDS = ("read", "screen", "control", "job")
 
 DEFAULTS: dict[str, Any] = {
-    "server": {"port": 8765, "mcp": False, "tunnel": "quick", "tunnel_name": "", "public_url": ""},
+    "server": {
+        "port": 8765, "mcp": False, "tunnel": "quick", "protocol": "http2", "tunnel_name": "", "public_url": "",
+    },
     # Claude Code inside Ubuntu already asks you in Duet before each command.
     "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow"},
     # Claude through the custom connector: OK on the phone before anything that changes it.

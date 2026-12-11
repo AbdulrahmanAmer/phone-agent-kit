@@ -53,6 +53,8 @@ or the pairing code, so you can share its output:
 
 ## 3. Keep the address
 
+The tunnel uses HTTP/2 by default (`[server] protocol`), since mobile networks often drop QUIC.
+
 A **quick tunnel** needs no account, but its address changes every time the bridge starts,
 and Cloudflare gives it no uptime guarantee. After each restart, remove the connector and add
 it with the new address (and a new pairing code).

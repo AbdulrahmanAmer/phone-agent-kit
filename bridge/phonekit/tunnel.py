@@ -37,13 +37,15 @@ def start(mode: str, wait: float = 30) -> str:
         raise PhoneError("cloudflared isn't installed. Run: pkg install cloudflared")
     stop()
     private_dir(BRIDGE)
+    # HTTP/2 over TCP is steadier than QUIC on mobile networks, which drop QUIC's UDP packets.
+    base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"]]
     match mode:
         case "quick":
-            cmd = ["cloudflared", "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{cfg['port']}"]
+            cmd = [*base, "--url", f"http://127.0.0.1:{cfg['port']}"]
         case "named":
             if not (cfg["tunnel_name"] and cfg["public_url"]):
                 raise PhoneError("Set [server] tunnel_name and public_url in config.toml for a named tunnel.")
-            cmd = ["cloudflared", "tunnel", "--no-autoupdate", "run", cfg["tunnel_name"]]
+            cmd = [*base, "run", cfg["tunnel_name"]]
         case _:
             raise ValueError(f"Unknown tunnel {mode}")
     with LOG.open("wb") as log:

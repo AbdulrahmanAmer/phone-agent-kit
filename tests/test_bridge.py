@@ -917,7 +917,7 @@ class Tunnel(Base):
         url = tunnel.start("quick", wait=10)
         self.assertEqual(url, "https://quiet-fox-bright.trycloudflare.com")
         self.assertEqual(server.base_url(), url)
-        self.assertIn("cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765", calls())
+        self.assertIn("cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8765", calls())
         self.assertTrue(tunnel.stop())
         self.assertIsNone(tunnel.running())
 
