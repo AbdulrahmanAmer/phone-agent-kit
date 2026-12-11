@@ -13,7 +13,7 @@
 # It never reads, stores or prints your sign-in. You sign in yourself.
 #
 # Usage: bash setup.sh [--dry-run] [--yes] [--wake-only | --no-wake]
-#                      [--login | --no-login] [--skip-upgrade]
+#                      [--login | --no-login] [--skip-upgrade] [--full-upgrade]
 
 set -Eeuo pipefail
 KIT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -21,7 +21,7 @@ KIT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 . "$KIT_DIR/lib/common.sh"
 
 MIN_FREE_MB=3072   # Ubuntu + Claude Code take about 2 GB
-ASSUME_YES=0 SKIP_UPGRADE=0 LOGIN=ask WAKE=1 CLAUDE=1
+ASSUME_YES=0 SKIP_UPGRADE=0 FULL_UPGRADE="" LOGIN=ask WAKE=1 CLAUDE=1
 APT_KEEP_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/listen.py wake/requirements.txt
            device-check.sh setup.sh uninstall.sh
@@ -39,7 +39,8 @@ usage() {
   --no-wake       Skip the wake word
   --login         Start the Claude sign-in at the end without asking
   --no-login      Skip sign-in (run `phone-rc login` later)
-  --skip-upgrade  Skip pkg/apt upgrades (not advised: old SSL breaks the installer)
+  --skip-upgrade  Skip the Termux pkg upgrade (not advised: old SSL breaks the installer)
+  --full-upgrade  Also upgrade every Ubuntu package (slow; off by default)
 EOF
 }
 
@@ -52,6 +53,7 @@ while (($#)); do
     --login) LOGIN=yes ;;
     --no-login) LOGIN=no ;;
     --skip-upgrade) SKIP_UPGRADE=1 ;;
+    --full-upgrade) FULL_UPGRADE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; pk_die "Unknown option: $1" ;;
   esac
@@ -99,6 +101,7 @@ preflight() {
   local what=()
   ((WAKE)) && what+=("the wake word")
   ((CLAUDE)) && what+=("Ubuntu and Claude Code (about 2 GB)")
+  pk_log "Keep Termux open in front until setup finishes; Android may stop it in the background."
   ((ASSUME_YES || PK_DRY)) || pk_ask "Set up $(printf '%s and ' "${what[@]}" | sed 's/ and $//') now?" || pk_die "Stopped. Nothing was changed."
 }
 
@@ -145,13 +148,27 @@ install_ubuntu() {
     pk_run proot-distro install "$PK_DISTRO"
     pk_state_set INSTALLED_UBUNTU 1
   fi
-  local upgrade="apt-get -y ${APT_KEEP_CONF[*]} upgrade"
-  ((SKIP_UPGRADE)) && upgrade=":"
-  in_distro "set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-$upgrade
-apt-get install -y --no-install-recommends ca-certificates curl git procps"
+  # Android can kill a long apt run (low memory or the phantom-process limit), so each
+  # batch is small, starts by finishing any half-done install, and is retried.
+  local batch
+  for batch in "update" "ca-certificates curl" "git procps" ${FULL_UPGRADE:+upgrade}; do
+    apt_step "$batch"
+  done
+}
+
+apt_step() {  # apt_step "update" | "upgrade" | "pkg pkg...": one small apt run, up to 3 tries
+  local cmd try
+  case "$1" in
+    update) cmd="apt-get update" ;;
+    upgrade) cmd="apt-get -y ${APT_KEEP_CONF[*]} upgrade" ;;
+    *) cmd="apt-get install -y --no-install-recommends ${APT_KEEP_CONF[*]} $1" ;;
+  esac
+  for try in 1 2 3; do
+    in_distro "export DEBIAN_FRONTEND=noninteractive
+dpkg --configure -a --force-confdef --force-confold && apt-get -f install -y ${APT_KEEP_CONF[*]} && $cmd" && return 0
+    ((try < 3)) && pk_warn "Ubuntu step '$1' was stopped (try $try of 3). Keep Termux open; retrying."
+  done
+  pk_die "Ubuntu step '$1' kept being stopped. Keep Termux open in front, see 'Keep it running' in the README, then re-run."
 }
 
 install_claude() {

@@ -63,7 +63,9 @@ case "\$1" in
 esac
 EOF
 export FAKE_PD="$T/proot-distro"
-stub "$DSTUB/apt-get" 'echo "apt-get $*" >> "$CALLS"'
+stub "$DSTUB/apt-get" 'echo "apt-get $*" >> "$CALLS"
+if [[ -n "${FLAKY_APT:-}" && "$*" == *"git procps"* && ! -e "$FLAKY_APT" ]]; then touch "$FLAKY_APT"; exit 137; fi'
+stub "$DSTUB/dpkg" 'echo "dpkg $*" >> "$CALLS"'
 stub "$DSTUB/free" 'echo "Mem: 11Gi 5Gi"'
 stub "$DSTUB/curl" 'out=${@: -1}; cat > "$out" <<"I"
 mkdir -p "$HOME/.local/bin"
@@ -133,6 +135,13 @@ check "re-run is idempotent (no reinstall, no new commit, PATH once)" bash -c "
   test \$(grep -c 'proot-distro install' '$CALLS') -eq 1 &&
   test \$(git -C '$ROOTFS/root/phone' rev-list --count HEAD) -eq 1 &&
   test \$(grep -c 'local/bin' '$ROOTFS/root/.bashrc') -eq 1"
+check "Ubuntu: half-done installs finished first" grep -q 'dpkg --configure -a --force-confdef --force-confold' "$CALLS"
+check "Ubuntu: needed packages in small batches" bash -c "grep -q 'apt-get install .* ca-certificates curl\$' '$CALLS' && grep -q 'apt-get install .* git procps\$' '$CALLS'"
+check "Ubuntu: no full upgrade by default" bash -c "! grep -q 'apt-get .*upgrade\$' '$CALLS'"
+: > "$CALLS"
+FLAKY_APT="$T/flaky" bash "$KIT/setup.sh" --yes --no-login --no-wake --full-upgrade > "$T/setup3.log" 2>&1 && ok "a stopped apt step is retried" || { bad "a stopped apt step is retried"; tail -20 "$T/setup3.log"; }
+check "retry is announced" grep -q "Ubuntu step 'git procps' was stopped (try 1 of 3)" "$T/setup3.log"
+check "--full-upgrade upgrades Ubuntu" grep -q 'apt-get .*upgrade$' "$CALLS"
 
 echo "phone-rc"
 phone-rc start --verbose > /dev/null 2>&1

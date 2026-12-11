@@ -35,6 +35,9 @@ bash ~/phone-agent-kit/setup.sh --wake-only
 ```
 
 See every step without changing anything: `bash ~/phone-agent-kit/setup.sh --dry-run`.
+Keep Termux open in front until setup finishes, because Android can stop it in the background.
+Ubuntu only gets the packages the kit needs, in small steps that are retried if Android stops
+them. Add `--full-upgrade` to also upgrade every Ubuntu package.
 Setup is safe to re-run; it skips what is already done and logs to `~/.phone-kit/logs/`.
 
 ## Use it
@@ -154,7 +157,7 @@ If the app can't be found, run `phone-wake app` to see what was detected, and
 
 On a Linux machine, not on a phone:
 
-- `tests/run-tests.sh`: 58 checks with a fake Termux, fake sysfs and procfs, a fake
+- `tests/run-tests.sh`: 64 checks with a fake Termux, fake sysfs and procfs, a fake
   proot-distro (both its new and old folder layouts), fake apt and installer, and fake
   `am`, `pm`, PulseAudio and microphone. It covers dry runs changing nothing, a full
   install, re-runs being idempotent, `phone-rc` arguments, the device report's numbers,
