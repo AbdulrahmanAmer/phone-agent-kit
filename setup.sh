@@ -23,7 +23,7 @@ KIT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 MIN_FREE_MB=3072   # Ubuntu + Claude Code take about 2 GB
 ASSUME_YES=0 SKIP_UPGRADE=0 FULL_UPGRADE="" LOGIN=ask WAKE=1 CLAUDE=1
 APT_KEEP_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/listen.py wake/requirements.txt
+KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/listen.py wake/android.py wake/requirements.txt
            device-check.sh setup.sh uninstall.sh
            templates/CLAUDE.md templates/.gitignore templates/rc-settings.json templates/bridge-config.toml
            bridge/phone bridge/pyproject.toml "$KIT_DIR"/bridge/phonekit/*.py

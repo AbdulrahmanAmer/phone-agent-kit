@@ -9,15 +9,20 @@
 #   phone-wake phrase "hey jarvis" Change the wake phrase (default: hey claude)
 #   phone-wake app [PACKAGE]       Show or set the app a wake opens
 #   phone-wake open                Open Claude Duet now, exactly as a wake does
+#   phone-wake mode [auto|assist|app]  How a wake opens it (auto: voice when it's your assistant)
+#   phone-wake mic [on|off]        Who needs the microphone now; on/off: make way for them
+#   phone-wake duet [unrestrict]   Claude Duet's assistant and battery settings; unrestrict turns
+#                                  its battery optimization off so it isn't stopped in the background
 #   phone-wake test [FILE.wav]     Check the engine (or your phrase in a 16 kHz mono WAV)
 #   phone-wake boot on|off         Start listening when the phone starts (needs Termux:Boot)
 #   phone-wake log                 Show the last lines of the listener's log
 #   phone-wake remove              Remove the listener, its model and its settings
 #
-# Settings are in ~/.phone-kit/wake/config. OPEN_MODE=assist presses the assistant
-# key through Shizuku's rish instead of opening the app; that starts voice only if
-# Claude Duet is your default digital assistant. THRESHOLD (0.05 to 0.9): raise it
-# if it wakes by mistake, lower it if it misses you.
+# Settings are in ~/.phone-kit/wake/config. Opening and making way go through adb to the
+# phone itself (wireless debugging, as the bridge uses), because Android blocks Termux from
+# opening apps in the background. While Claude Duet, another app or a phone call uses the
+# microphone, the listener lets go of it and waits (MIC_SHARE=on). THRESHOLD (0.05 to 0.9):
+# raise it if it wakes by mistake, lower it if it misses you.
 
 set -Eeuo pipefail
 KIT_DIR="$(dirname "$(dirname "$(readlink -f "$0")")")"
@@ -38,9 +43,10 @@ MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$M
 MODEL_SHA256="f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"
 WHEEL_PLATFORM="android_24_arm64_v8a"   # sherpa-onnx's wheels built for Termux's Python
 PY_WANT="3.14"
-PKGS=(python python-pip pulseaudio termux-api bzip2)
+PKGS=(python python-pip pulseaudio termux-api android-tools bzip2)
 
-PHRASE="hey claude" APP="" OPEN_MODE="app" THRESHOLD="0.2" BOOST="2.0"
+PHRASE="hey claude" APP="" OPEN_MODE="auto" ASSIST_KEY="ASSIST" MIC_SHARE="on" MIC_IGNORE=""
+THRESHOLD="0.2" BOOST="2.0"
 # shellcheck disable=SC1090
 [[ -f "$CONFIG" ]] && . "$CONFIG"
 
@@ -50,6 +56,8 @@ config_set() {  # config_set KEY VALUE
   mv "$CONFIG.tmp" "$CONFIG"
   printf -v "$1" '%s' "$2"
 }
+
+droid() { python3 "$KIT_DIR/wake/android.py" "$@"; }  # Android's side, through adb
 
 listen() { python3 "$LISTEN" --model-dir "$MODEL_DIR" --threshold "$THRESHOLD" --boost "$BOOST" "$@"; }
 
@@ -70,15 +78,14 @@ find_app() {  # the Claude Duet package: config, else the one Anthropic app that
   esac
 }
 
-open_duet() {
+open_duet() {  # prints what happened, so the listener's log shows each wake's result
   pk_has termux-vibrate && termux-vibrate -d 60 >/dev/null 2>&1 &
-  if [[ "$OPEN_MODE" == assist ]]; then
-    pk_has rish || pk_die "OPEN_MODE=assist needs Shizuku's rish. Set OPEN_MODE=app in $CONFIG."
-    rish -c 'input keyevent KEYCODE_ASSIST'
-  else
-    am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
-      -f 0x10200000 -p "$(find_app)" >/dev/null
-  fi
+  local app rc=0
+  app=$(find_app)
+  droid open "$app" --mode "$OPEN_MODE" --key "$ASSIST_KEY" || rc=$?
+  ((rc == 3)) || return "$rc"
+  echo "Opening it from Termux instead; Android may block that while Termux is in the background."
+  am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -p "$app" >/dev/null
 }
 
 mic_ready() {  # PulseAudio running with Android's microphone as its source
@@ -143,6 +150,7 @@ cmd_setup() {
   ((PK_DRY)) && return 0
   check_engine
   pk_log "Done. Say \"$PHRASE\" after: phone-wake start"
+  pk_log "With wireless debugging on, phone-wake duet shows whether Android may stop Claude Duet in the background."
 }
 
 cmd_test() {
@@ -160,11 +168,13 @@ cmd_start() {
   [[ -f "$MODEL_DIR/tokens.txt" ]] || pk_die "Not set up yet. Run: phone-wake setup"
   local pid
   if pid=$(running_pid); then pk_log "Already listening (pid $pid)."; return 0; fi
-  [[ "$OPEN_MODE" == assist ]] || find_app >/dev/null
+  find_app >/dev/null
   mic_ready
   pk_wake lock
+  local share=()
+  [[ "$MIC_SHARE" == on ]] && share=(--mic-share --mic-ignore "$MIC_IGNORE")
   nohup python3 "$LISTEN" --model-dir "$MODEL_DIR" --phrase "$PHRASE" --threshold "$THRESHOLD" \
-    --boost "$BOOST" --on-detect "$(printf 'bash %q open' "$SELF")" >>"$LOG" 2>&1 &
+    --boost "$BOOST" "${share[@]}" --on-detect "$(printf 'bash %q open' "$SELF")" >>"$LOG" 2>&1 &
   echo $! > "$PID_FILE"
   sleep 3
   running_pid >/dev/null || pk_die "The listener stopped right away. See: phone-wake log"
@@ -187,8 +197,10 @@ cmd_stop() {
 cmd_status() {
   local pid app
   pid=$(running_pid) && echo "Listening: yes (pid $pid)" || echo "Listening: no"
-  echo "Phrase: $PHRASE   Threshold: $THRESHOLD   Open mode: $OPEN_MODE"
-  app=$(find_app 2>&1) && echo "Opens: $app" || echo "Opens: ? ($app)"
+  echo "Phrase: $PHRASE   Threshold: $THRESHOLD   Open mode: $OPEN_MODE   Makes way on the mic: $MIC_SHARE"
+  if app=$(find_app 2>&1); then echo "Opens: $app"; else echo "Opens: ? ($app)"; app=""; fi
+  droid mic --ignore "$MIC_IGNORE" 2>&1 || true
+  [[ -n "$app" ]] && { droid duet "$app" 2>&1 || true; }
   [[ -f "$MODEL_DIR/tokens.txt" ]] && echo "Model: installed" || echo "Model: not installed (phone-wake setup)"
   [[ -f "$BOOT_FILE" ]] && echo "Start at boot: on" || echo "Start at boot: off"
 }
@@ -206,6 +218,33 @@ cmd_app() {
   [[ -n "${1:-}" ]] || { find_app; echo; return 0; }
   config_set APP "$1"
   pk_log "A wake now opens $1. Try it: phone-wake open"
+}
+
+cmd_mode() {
+  [[ -n "${1:-}" ]] || { echo "$OPEN_MODE"; return 0; }
+  [[ "$1" =~ ^(auto|assist|app)$ ]] || pk_die "Use: phone-wake mode auto|assist|app"
+  config_set OPEN_MODE "$1"
+  pk_log "A wake now opens Claude Duet with: $1. Try it: phone-wake open"
+}
+
+cmd_mic() {
+  case "${1:-}" in
+    "")     droid mic --ignore "$MIC_IGNORE" ;;
+    on|off) config_set MIC_SHARE "$1"
+            pk_log "Making way on the microphone: $1."
+            if running_pid >/dev/null; then cmd_stop; cmd_start; fi ;;
+    *)      pk_die "Use: phone-wake mic [on|off]" ;;
+  esac
+}
+
+cmd_duet() {
+  local app
+  app=$(find_app)
+  case "${1:-}" in
+    "")         droid duet "$app" ;;
+    unrestrict) droid duet "$app" --unrestrict ;;
+    *)          pk_die "Use: phone-wake duet [unrestrict]" ;;
+  esac
 }
 
 cmd_boot() {
@@ -226,7 +265,7 @@ cmd_remove() {
 }
 
 case "${1:-help}" in
-  setup|start|stop|status|phrase|app|open|test|boot|remove|log) ;;
+  setup|start|stop|status|phrase|app|open|mode|mic|duet|test|boot|remove|log) ;;
   help|-h|--help) pk_help "$0"; exit 0 ;;
   *) pk_die "Unknown command '$1'. Try: phone-wake help" ;;
 esac

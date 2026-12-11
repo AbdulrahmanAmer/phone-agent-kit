@@ -169,12 +169,35 @@ check "finds the older installed-rootfs layout" bash -c "PREFIX='$T/legacy'; mkd
 
 echo "phone-wake"
 check "finds Claude Duet's package, not the regular Claude app" test "$(phone-wake app)" == com.anthropic.duet.test
-phone-wake open
-check "open launches that app" grep -q 'am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -p com.anthropic.duet.test' "$CALLS"
+out=$(phone-wake open 2>&1)
+check "open without adb falls back to Termux" grep -q 'am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -p com.anthropic.duet.test' "$CALLS"
+check "open says why it used Termux" grep -q "Opening it from Termux instead" <<<"$out"
+# The phone's own adb (wireless debugging): Claude Duet is the default assistant and its key brings it up.
+ADB="$T/adb-stub"; mkdir -p "$ADB"
+stub "$ADB/adb" 'if [[ "$1" == devices ]]; then printf "List of devices attached\n127.0.0.1:41234\tdevice\n"; exit; fi
+  cmd=${*:4} S=${CALLS%/*}; echo "adb $1 $2 $3 $cmd" >> "$CALLS"
+  case "$cmd" in
+    "settings get secure assistant"*) echo com.anthropic.duet.test/.Voice ;;
+    "input keyevent KEYCODE_ASSIST"*) touch "$S/assist-pressed" ;;
+    "dumpsys appops"*) printf "  Uid 1:\n    Package com.termux:\n          Running start at: +1s\n"
+      [[ -f "$S/duet-recording" ]] && printf "    Package com.anthropic.duet.test:\n          Running start at: +1s\n"
+      [[ "$cmd" == *@@* ]] && printf "@@\n  mCallState=0\n" ;;
+    "dumpsys window"*) [[ -f "$S/assist-pressed" ]] && echo "  mCurrentFocus=Window{1 u0 com.anthropic.duet.test/a.Main}" ;;
+  esac
+  exit 0'
+: > "$CALLS"; out=$(PATH="$ADB:$PATH" phone-wake open 2>&1)
+check "open through adb presses the assistant key" grep -q 'adb -s 127.0.0.1:41234 shell input keyevent KEYCODE_ASSIST' "$CALLS"
+check "open checks Duet came up, without Termux" bash -c '[[ "$1" == *"is in front (assist)"* ]] && ! grep -q "^am start" "$2"' _ "$out" "$CALLS"
+touch "$T/duet-recording"
+check "mic: Duet recording means busy" bash -c 'PATH="$1:$PATH" phone-wake mic | grep -q "busy, com.anthropic.duet.test is using the microphone"' _ "$ADB"
+: > "$CALLS"; out=$(PATH="$ADB:$PATH" phone-wake open 2>&1)
+check "a wake during a Duet call changes nothing" bash -c '[[ "$1" == *"already listening"* ]] && ! grep -q keyevent "$2"' _ "$out" "$CALLS"
+rm -f "$T/duet-recording"
+check "mode refuses what it doesn't know" bash -c "! phone-wake mode sideways 2>/dev/null"
 check "unknown command refused" bash -c "! phone-wake nope 2>/dev/null"
 check "start refuses before setup" bash -c "! phone-wake start 2>/dev/null"
 out=$(FAKE_NO_ENGINE=1 PK_DRY=1 phone-wake setup 2>&1)
-check "setup dry run: Termux packages" grep -q "'pkg' 'install' '-y' 'python' 'python-pip' 'pulseaudio' 'termux-api' 'bzip2'" <<<"$out"
+check "setup dry run: Termux packages" grep -q "'pkg' 'install' '-y' 'python' 'python-pip' 'pulseaudio' 'termux-api' 'android-tools' 'bzip2'" <<<"$out"
 check "setup dry run: engine from pinned hashes" grep -q "'--require-hashes' '-r' '.*wake/requirements.txt'" <<<"$out"
 check "setup dry run: model and microphone" bash -c 'grep -q kws-zipformer-gigaspeech <<<"$1" && grep -q termux-microphone-record <<<"$1"' _ "$out"
 check "setup dry run writes nothing" test ! -e "$HOME/.phone-kit/wake"

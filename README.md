@@ -90,7 +90,8 @@ Android stops background apps. Do these once:
 - **Android 12 or later:** Settings → Developer options → turn on
   "Disable child process restrictions" (or the phantom process killer stops Claude Code).
 - Settings → Apps → Termux → Battery → **Unrestricted**. Do the same for Termux:API.
-- For the wake word to open an app while Termux is in the background:
+- For the wake word to open Claude Duet while Termux is in the background: wireless debugging
+  (as for the bridge), or as a fallback
   Settings → Apps → Termux → **Display over other apps** → allow.
 - **Infinix, Tecno, itel (XOS):** XOS freezes Termux 5 s after it leaves the screen, whatever
   the battery settings say, and Claude gets Bad Gateway. Turn that off with
@@ -104,7 +105,7 @@ Android stops background apps. Do these once:
 | Command | What it does | What it changes |
 |---|---|---|
 | `setup.sh` | Runs everything below in order, with a wake lock during setup | Termux packages, `~/.phone-kit/`, `$PREFIX/share/phone-agent-kit/`, four commands in `$PREFIX/bin` |
-| `phone-wake setup` | Installs `python`, `python-pip`, `pulseaudio`, `termux-api`, `bzip2`; installs the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) speech engine from hash-pinned wheels; downloads a 3.3M-parameter keyword model (checksum checked); asks for the microphone once | Termux packages, Python site-packages, `~/.phone-kit/wake/` |
+| `phone-wake setup` | Installs `python`, `python-pip`, `pulseaudio`, `termux-api`, `android-tools`, `bzip2`; installs the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) speech engine from hash-pinned wheels; downloads a 3.3M-parameter keyword model (checksum checked); asks for the microphone once | Termux packages, Python site-packages, `~/.phone-kit/wake/` |
 | `phone-wake start` | Records the mic with PulseAudio, spots the phrase on the phone's CPU, opens Claude Duet on a hit (5 s cooldown, short vibration) | Holds a wake lock while listening. Android shows the microphone dot |
 | `phone-rc` | Starts `claude remote-control --name Phone --spawn same-dir` in `/root/phone`, with ask-first permissions, in the isolated sandbox (Ubuntu can't see Termux's or Android's files) | Wake lock while running |
 | `phone-device-check` | Read-only report; writes JSON and text to `~/.phone-kit/reports/` and copies the JSON into the sandbox for Claude | Report files only |
@@ -155,11 +156,18 @@ Claude Duet has no public link or Android intent that starts a voice call direct
 neither does the regular Claude app (its assistant intents open text chat). So a wake
 opens Claude Duet and you tap voice once.
 
-Hands-free option, untested: if Claude Duet can be set as the default digital assistant,
-set `OPEN_MODE=assist` in `~/.phone-kit/wake/config`. A wake then presses the assistant
-key through [Shizuku](https://shizuku.rikka.app/)'s `rish`, which is how the regular
-Claude app starts voice mode. If a direct link appears later, only `open_duet` in
-`bin/phone-wake` needs to change.
+When Claude Duet is your default digital assistant, a wake presses the assistant key instead
+(`phone-wake mode auto`, the default), which starts its voice the way a long press on home does.
+If that doesn't bring Claude Duet up, the wake opens its start screen. Both go through adb to the
+phone itself (wireless debugging), because Android blocks Termux from opening apps while it's in
+the background; each wake writes what came to the front in `phone-wake log`. Without adb it falls
+back to Termux's own `am`.
+
+The listener makes way on the microphone: while Claude Duet, another app or a phone call is
+recording, it stops recording and waits, then listens again (`phone-wake mic` shows who has it;
+`phone-wake mic off` turns this off). That also needs adb; without it, a Claude Duet call can lose
+the microphone to the listener. `phone-wake duet` shows whether Android may stop Claude Duet in the
+background, and `phone-wake duet unrestrict` turns its battery optimization off.
 
 If the app can't be found, run `phone-wake app` to see what was detected, and
 `phone-wake app <package>` to set it.
@@ -184,12 +192,12 @@ and `phone-bridge doctor`. Found there and fixed:
 
 On a Linux machine:
 
-- `tests/run-tests.sh`: 64 checks with a fake Termux, fake sysfs and procfs, a fake
+- `tests/run-tests.sh`: 70 checks with a fake Termux, fake sysfs and procfs, a fake
   proot-distro (both its new and old folder layouts), fake apt and installer, and fake
   `am`, `pm`, PulseAudio and microphone. It covers dry runs changing nothing, a full
   install, re-runs being idempotent, `phone-rc` arguments, the device report's numbers,
   the wake word end to end (a recording of "light up" in, `am start` for Claude Duet
-  out), and uninstall.
+  out), opening Claude Duet and making way on the microphone through a fake adb, and uninstall.
 - The real speech engine and model, on the x86 build of the same sherpa-onnx version:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
@@ -213,10 +221,14 @@ On a Linux machine:
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
   and MCP itself.
+- `tests/test_wake.py`: 16 tests of the wake word's Android side: who records, calls, the app in
+  front, the assistant key with the start screen as fallback, leaving a running Duet call alone, and
+  the listener letting go of the recorder and coming back.
 - `shellcheck` on every script and `ruff` on the Python, with no warnings.
 
 Not tested on a phone yet: the wake word (whether Termux's pip accepts the Android wheels,
-microphone access through PulseAudio, opening Claude Duet from the background), battery
+microphone access through PulseAudio, Android's exact output for who records, the assistant
+key starting Claude Duet's voice), battery
 drain, whether Claude Code runs under `--isolated`, finding adb's port by mDNS, the
 notification buttons, a restart with XOS's freezer kept off, long screen-off periods, the helper
 that reads app names, and a Termux terminal.

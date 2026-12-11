@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import contextlib
 import re
 import shlex
 import signal
@@ -158,17 +159,38 @@ def read_chunks(stream):
         yield raw
 
 
-def mic_chunks(rec_cmd: str):
-    """Audio from the recorder; restarts it if it stops, gives up after 5 quick failures."""
+def _pactl_suspend(on: bool) -> None:
+    """Have PulseAudio let go of (or take back) Android's recorder, not only stop our own stream."""
+    with contextlib.suppress(OSError):
+        subprocess.run(["pactl", "suspend-source", "@DEFAULT_SOURCE@", str(int(on))],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def mic_chunks(rec_cmd: str, guard=None):
+    """Audio from the recorder; restarts it if it stops, gives up after 5 quick failures.
+
+    With a guard, it stops recording while another app or a call needs the microphone, and goes on after.
+    """
     failures = 0
     while failures < 5:
+        if guard and guard.reason:
+            print(f"{time.strftime('%H:%M:%S')} paused: {guard.reason}", file=sys.stderr, flush=True)
+            _pactl_suspend(True)
+            guard.wait_free()
+            _pactl_suspend(False)
+            print(f"{time.strftime('%H:%M:%S')} listening again", file=sys.stderr, flush=True)
         started = time.monotonic()
         rec = subprocess.Popen(shlex.split(rec_cmd), stdout=subprocess.PIPE)
         try:
-            yield from read_chunks(rec.stdout)
+            for raw in read_chunks(rec.stdout):
+                yield raw
+                if guard and guard.reason:
+                    break
         finally:
             rec.terminate()
             rec.wait()
+        if guard and guard.reason:
+            continue  # we let go on purpose
         failures = failures + 1 if time.monotonic() - started < 30 else 0
         print(f"Recorder stopped (exit {rec.returncode}); restarting.", file=sys.stderr, flush=True)
         time.sleep(2 * failures)
@@ -195,6 +217,9 @@ def main() -> None:
     p.add_argument("--on-detect", help="shell command to run when the phrase is heard")
     p.add_argument("--rec-cmd", default="parec --raw --rate=16000 --channels=1 --format=s16le --latency-msec=100",
                    help="command that writes raw 16 kHz s16le mono audio to stdout")
+    p.add_argument("--mic-share", action="store_true",
+                   help="let go of the microphone while another app records or a call is on (needs adb)")
+    p.add_argument("--mic-ignore", default="", help="packages that may record without pausing, comma-separated")
     p.add_argument("--stdin", action="store_true", help="read raw audio from stdin instead of recording")
     p.add_argument("--test-wav", type=Path, help="spot in a WAV file instead of the microphone")
     p.add_argument("--print-tokens", action="store_true", help="show how the phrase is spelled and exit")
@@ -215,7 +240,7 @@ def main() -> None:
         last = now
         print(f"{time.strftime('%H:%M:%S')} heard: {args.phrase}", flush=True)
         if args.on_detect:
-            subprocess.Popen(args.on_detect, shell=True)  # noqa: S602 - command comes from the owner's own config
+            subprocess.Popen(args.on_detect, shell=True)  # the owner's own command, from their config
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so the recorder is stopped too
     if args.test_wav:
@@ -223,7 +248,12 @@ def main() -> None:
     elif args.stdin:
         source = read_chunks(sys.stdin.buffer)
     else:
-        source = mic_chunks(args.rec_cmd)
+        guard = None
+        if args.mic_share:
+            from android import MicGuard  # next to this file
+            guard = MicGuard(frozenset(filter(None, args.mic_ignore.split(","))),
+                             log=lambda m: print(m, file=sys.stderr, flush=True))
+        source = mic_chunks(args.rec_cmd, guard)
     print(f"Listening for '{args.phrase}' ({' '.join(tokens)})", file=sys.stderr, flush=True)
     hits = spot(spotter, source, on_hit)
     if args.test_wav:
