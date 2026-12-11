@@ -173,6 +173,9 @@ and `phone-bridge doctor`. Found there and fixed:
 
 - **XOS's freezer** stopped Termux in the background (Bad Gateway). It was turned off by hand with
   the same call `phone-bridge xos-freezer off` makes; the command itself hasn't run on the phone yet.
+- **A notification over the app** took a tap meant for YouTube's search button and opened another
+  app, which then got the typing. Taps now refuse a point that a notification covers, and taps and
+  typing take `expect_package`. Read from Android's window list in tests only; not yet run on the phone.
 
 On a Linux machine:
 
@@ -186,7 +189,7 @@ On a Linux machine:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 94 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 99 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
@@ -198,7 +201,8 @@ On a Linux machine:
   Cloudflare, a named tunnel whose address stays dead or a dead cloudflared it started itself is
   restarted, a round that comes minutes late is logged as the phone pausing Termux and fails
   `doctor`), XOS's freezer (turned off and read back, kept off by the watchdog, only on XOS, an
-  unchecked Usf version, a refused call, the helper checked against its source), boot start, the named tunnel
+  unchecked Usf version, a refused call, the helper checked against its source), taps refused under a notification and typing refused
+  when another app took over, boot start, the named tunnel
   touching only its own hostname, its dashboard token kept owner-only and never shown,
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)

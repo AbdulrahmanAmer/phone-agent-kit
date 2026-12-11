@@ -120,6 +120,8 @@ def xos(cmd: str) -> int | None:
 def shell(cmd: str) -> int:
     if (code := xos(cmd)) is not None:
         return code
+    if cmd.startswith("dumpsys input"):  # the input dispatcher's windows, top first, from $FAKE_T/input
+        print(read("input")); return 0
     if cmd.startswith("sleep"):
         time.sleep(float(cmd.split()[1]))
     if "deviceidle" in cmd:  # doctor: wake locks held by Termux, then whether it's exempt from battery limits
@@ -371,7 +373,8 @@ class Controls(Base):
     def test_open_app_goes_through_adb(self) -> None:
         """Termux's own am can't resolve other apps' start screens on newer Android; the adb shell can."""
         r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
-        self.assertEqual((r.code, r.text), (0, "Done: org.telegram.messenger is in front."))
+        self.assertEqual(r.code, 0)
+        self.assertTrue(r.text.startswith("Done: org.telegram.messenger is in front."), r.text)
         self.assertIn("am start -n org.telegram.messenger/org.telegram.ui.LaunchActivity", calls())
         self.assertNotIn("\nam start", calls())  # not Termux's own am
         r = core.call("local", "open_app", {"package": "com.example.nothing"})
@@ -619,7 +622,7 @@ class Scenarios(Base):
     def test_slow_launch_then_one_that_never_shows(self) -> None:
         self.flag("launch_delay", "1.5")
         r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
-        self.assertEqual(r.text, "Done: org.telegram.messenger is in front.")
+        self.assertTrue(r.text.startswith("Done: org.telegram.messenger is in front."), r.text)
         self.flag("launch_never")
         r = core.call("local", "open_app", {"package": "com.android.chrome"})
         self.assertIn("Sent, not confirmed", r.text)
@@ -1466,6 +1469,76 @@ class XosFreezer(Base):
         w = watch.Watch(daemon_alive=lambda: True, start_daemon=lambda: None, mcp=False)
         self.assertEqual(w.tick(), "ok")
         self.assertNotIn("is_enabled_hiber", calls())
+
+
+def input_windows(*above: str) -> None:
+    """Android's input dispatcher with these windows over Chrome (the app in front), top first."""
+    app = ("name='Window{2b u0 com.android.chrome/com.google.android.apps.chrome.Main}', id=2, displayId=0, "
+           "inputConfig=0x0, alpha=1.00, frame=[0,0][1080,2400], globalScale=1.000000, "
+           "touchableRegion=[0,0][1080,2400], ownerPid=1200, ownerUid=10120, dispatchingTimeout=5000ms")
+    rows = "".join(f"      {i}: {w}\n" for i, w in enumerate([*above, app]))
+    (T / "input").write_text(f"INPUT MANAGER (dumpsys input)\nInput Dispatcher State:\n  Display: 0\n"
+                             f"    Windows:\n{rows}  Global monitors on display 0:\n    0: name='PointerEventDispatcher0'\n")
+
+
+def window(name: str, region: str, uid: int = 10050, config: str = "TRUSTED_OVERLAY") -> str:
+    return (f"name='Window{{1a u0 {name}}}', id=1, displayId=0, inputConfig={config}, alpha=1.00, "
+            f"frame=[0,0][1080,2400], globalScale=1.000000, touchableRegion={region}, ownerPid=900, "
+            f"ownerUid={uid}, dispatchingTimeout=5000ms")
+
+
+class TapSafety(Base):
+    """A notification that drops over the app must not take a tap, and typing must not go to an app that took over."""
+
+    HEADS_UP = window("NotificationShade", "[0,0][1080,400]")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup((T / "input").unlink, missing_ok=True)
+
+    def tapped(self) -> bool:
+        return "input tap" in calls()
+
+    def test_a_notification_over_the_point_takes_no_tap(self) -> None:
+        input_windows(self.HEADS_UP)
+        r = core.call("local", "tap", {"x": 980, "y": 160})
+        self.assertEqual(r.code, 1)
+        self.assertIn("NotificationShade is over com.android.chrome at 980,160", r.text)
+        self.assertFalse(self.tapped())
+        r = core.call("local", "tap", {"x": 540, "y": 1200})  # below the notification
+        self.assertEqual(r.code, 0, r.text)
+        self.assertIn("on com.android.chrome", r.text)
+
+    def test_hidden_windows_the_apps_own_popups_and_an_unknown_layout_dont_block(self) -> None:
+        for above in (window("NotificationShade", "[0,0][1080,2400]", config="NOT_VISIBLE|TRUSTED_OVERLAY"),
+                      window("PopupWindow:4f2a", "[0,0][1080,2400]", uid=10120)):
+            input_windows(above)
+            self.assertEqual(core.call("local", "tap", {"x": 980, "y": 160}).code, 0)
+        (T / "input").write_text("Input Manager State: something else\n")
+        self.assertEqual(core.call("local", "tap", {"x": 980, "y": 160}).code, 0)
+
+    def test_tap_text_checks_the_point_it_found(self) -> None:
+        input_windows(window("NotificationShade", "[880,2150][1080,2400]"))
+        r = core.call("local", "tap_text", {"text": "Send"})
+        self.assertIn("Not tapped", r.text)
+        self.assertFalse(self.tapped())
+
+    def test_expect_package_stops_taps_typing_and_enter_going_to_an_app_that_took_over(self) -> None:
+        front("com.anthropic.duet.test")
+        for name, args in (("tap", {"x": 5, "y": 5}), ("type_text", {"text": "lofi"}), ("key", {"key": "enter"})):
+            r = core.call("local", name, {**args, "expect_package": "com.google.android.youtube"})
+            self.assertEqual(r.code, 1, name)
+            self.assertIn("com.anthropic.duet.test is in front, not com.google.android.youtube", r.text)
+        self.assertNotIn("input ", calls())
+        self.assertEqual(core.call("local", "key", {"key": "home", "expect_package": "x.y"}).code, 0)
+
+    def test_open_app_waits_and_says_when_something_took_over(self) -> None:
+        with mock.patch.object(system, "foreground_app",
+                               side_effect=["org.telegram.messenger", "com.anthropic.duet.test"]):
+            r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
+        self.assertIn("then com.anthropic.duet.test came to the front", r.text)
+        r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
+        self.assertIn("expect_package=org.telegram.messenger", r.text)
 
 
 if __name__ == "__main__":

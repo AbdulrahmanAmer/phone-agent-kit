@@ -326,25 +326,57 @@ def screen_text() -> str:
 
 # ---------- control ----------
 _ON_SCREEN: dict[str, bool] = {"guard": True, "screen": True, "shot": True}  # acts on what's on screen
-@action("tap", "control", "Tap", "Tap the screen at x,y (pixels).",
-        Param("x", "integer", "x", min=0, max=10000), Param("y", "integer", "y", min=0, max=10000), **_ON_SCREEN)
-def tap(x: int, y: int) -> str:
+_PKG = r"[A-Za-z][\w]*(\.[A-Za-z][\w]*)+"
+_EXPECT = Param("expect_package", "string", "Only act if this app is in front (package name), so a call or "
+                "notification that took over can't receive it", required=False, pattern=_PKG, max_len=150)
+_SETTLE = 1.0  # seconds after an app comes up, for pop-ups (heads-up notifications) that come with the switch
+
+
+def _front(expect: str | None) -> str | None:
+    """The app in front, after checking it's the one the caller expects."""
+    front = system.foreground_app()
+    if expect and front != expect:
+        raise PhoneError(f"Not done: {front or 'an unknown app'} is in front, not {expect}. "
+                         "Something took over; open the app again, then retry.")
+    return front
+
+
+def _clear_point(x: int, y: int, expect: str | None) -> str | None:
+    """The app in front, after checking nothing (a notification, a system panel) covers x,y over it."""
+    front = _front(expect)
+    if front and (cover := system.covered_at(x, y, front)):
+        raise PhoneError(f"Not tapped: {cover} is over {front} at {x},{y}, most likely a notification. Wait "
+                         "about 5 s for it to go, or look with a screenshot, then try again.")
+    return front
+
+
+def _on(front: str | None) -> str:
+    return f" on {front}" if front else ""
+
+
+@action("tap", "control", "Tap", "Tap the screen at x,y (pixels). Refused if a notification covers the point.",
+        Param("x", "integer", "x", min=0, max=10000), Param("y", "integer", "y", min=0, max=10000), _EXPECT,
+        **_ON_SCREEN)
+def tap(x: int, y: int, expect_package: str | None = None) -> str:
+    front = _clear_point(x, y, expect_package)
     Adb.shell("input", "tap", str(x), str(y))
-    return f"Sent: tap at {x},{y}.{_SENT}"
+    return f"Sent: tap at {x},{y}{_on(front)}.{_SENT}"
 
 
 @action("tap_text", "control", "Tap text", "Tap the on-screen element whose text matches (exact, then contains).",
         Param("text", "string", "Text of the button or item", max_len=80),
-        Param("index", "integer", "Which match, from 1", required=False, min=1, max=20, default=1), **_ON_SCREEN)
-def tap_text(text: str, index: int = 1) -> str:
+        Param("index", "integer", "Which match, from 1", required=False, min=1, max=20, default=1), _EXPECT,
+        **_ON_SCREEN)
+def tap_text(text: str, index: int = 1, expect_package: str | None = None) -> str:
     nodes = _ui_nodes()
     hits = [n for n in nodes if n["label"].lower() == text.lower()] or \
            [n for n in nodes if text.lower() in n["label"].lower()]
     if len(hits) < index:
         raise PhoneError(f"No '{text}' on screen ({len(hits)} matches).")
     n = hits[index - 1]
+    front = _clear_point(n["x"], n["y"], expect_package)
     Adb.shell("input", "tap", str(n["x"]), str(n["y"]))
-    return f"Sent: tap on '{n['label']}' at {n['x']},{n['y']}.{_SENT}"
+    return f"Sent: tap on '{n['label']}' at {n['x']},{n['y']}{_on(front)}.{_SENT}"
 
 
 @action("swipe", "control", "Swipe", "Swipe from x1,y1 to x2,y2.",
@@ -368,11 +400,12 @@ def _typing_note() -> str:
 
 
 @action("type_text", "control", "Type text", "Type into the focused field. Never presses send.",
-        Param("text", "string", "Text to type", max_len=1000, private=True), **_ON_SCREEN)
-def type_text(text: str) -> str:
+        Param("text", "string", "Text to type", max_len=1000, private=True), _EXPECT, **_ON_SCREEN)
+def type_text(text: str, expect_package: str | None = None) -> str:
+    front = _front(expect_package)
     # `input text` reads %s as a space; escape % first so it is typed as itself.
     Adb.shell("input", "text", text.replace("%", r"\%").replace(" ", "%s"))
-    return f"Sent: {len(text)} characters typed.{_SENT}{_typing_note()}"
+    return f"Sent: {len(text)} characters typed{_on(front)}.{_SENT}{_typing_note()}"
 
 
 KEYS = ("back", "home", "recents", "enter", "delete", "tab", "volume_up", "volume_down", "mute",
@@ -383,13 +416,14 @@ _KEYCODES = {"recents": "APP_SWITCH", "delete": "DEL", "mute": "VOLUME_MUTE", "p
 
 @action("key", "control", "Press a key",
         "Press a system key on the screen's app. For a terminal, use term_keys, which can confirm it landed.",
-        Param("key", "string", "Key", enum=KEYS), **_ON_SCREEN)
-def key(key: str) -> str:
+        Param("key", "string", "Key", enum=KEYS), _EXPECT, **_ON_SCREEN)
+def key(key: str, expect_package: str | None = None) -> str:
+    front = _front(expect_package) if key in _TO_APP else None  # system keys (home, back) go anywhere
     Adb.shell("input", "keyevent", f"KEYCODE_{_KEYCODES.get(key, key.upper())}")
-    return f"Sent: the {key} key.{_SENT}"
+    return f"Sent: the {key} key{_on(front)}.{_SENT}"
 
 
-_PKG = r"[A-Za-z][\w]*(\.[A-Za-z][\w]*)+"
+_TO_APP = ("enter", "delete", "tab")  # keys that act inside the app in front
 
 
 @action("open_app", "control", "Open app", "Open an app by package name (see apps).",
@@ -400,7 +434,10 @@ def open_app(package: str) -> str:
     system.launch(package)
     for _ in range(8):  # apps can take a few seconds to come up
         if (front := system.foreground_app()) == package:
-            return f"Done: {package} is in front."
+            time.sleep(_SETTLE)
+            if (front := system.foreground_app()) != package:
+                return f"Opened {package}, but then {front or 'another app'} came to the front (a call or a pop-up?)."
+            return f"Done: {package} is in front. Pass expect_package={package} to taps and typing to keep them there."
         time.sleep(0.5)
     return f"Sent, not confirmed: asked Android to open {package}, but {front or 'an unknown app'} is still in front."
 

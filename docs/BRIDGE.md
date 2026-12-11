@@ -51,6 +51,14 @@ the app took it (pass `screenshot=true` to see), or **Failed** with the reason, 
 screen being off or locked. Taps, keys and checks share one open adb shell, so they don't
 start adb each time.
 
+**Pop-ups and apps that take over.** A notification can drop over the app between two calls.
+`tap` and `tap-text` read Android's own list of windows first and refuse when another app's window
+(a heads-up notification, a system panel) would take the touch at that point; they say which one,
+and Claude can wait a few seconds and try again. `tap`, `tap-text`, `type-text` and `key` (enter,
+delete, tab) also take `expect_package`: they refuse, and send nothing, when a different app is in
+front, for example after a notification tap opened another app. `open-app` waits a second after the
+app comes up and says so if something else came to the front.
+
 **Terminals.** `term-start` opens a tmux terminal inside the isolated Ubuntu sandbox:
 `ubuntu` for a shell, or `claude` to start Claude Code in one step. `term-run` types and
 presses Enter, `term-keys` presses keys like `1`, `enter` or `ctrl-c`, and both return the

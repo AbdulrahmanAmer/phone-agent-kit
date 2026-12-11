@@ -268,6 +268,39 @@ def screen_info() -> tuple[str | None, str | None]:
     return (m[1] if m else None), state
 
 
+_RECT = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+_PASSIVE = re.compile(r"inputConfig=\S*\b(NOT_VISIBLE|NOT_TOUCHABLE|SPY)\b|visible=false|alpha=0\.00")
+
+
+def covered_at(x: int, y: int, package: str) -> str | None:
+    """The window that would take a tap at x,y before `package`'s own window does, or None.
+
+    Reads Android's input dispatcher, which lists windows top first with the region each one takes
+    touches in. A heads-up notification or another system panel over the app shows up there; the app's
+    own popups (same owner) don't count. When the list isn't there or doesn't hold `package`, it answers
+    None: no evidence, so the tap goes ahead.
+    """
+    lines = Adb.shell("dumpsys", "input", timeout=10).splitlines()
+    head = next((i for i, ln in enumerate(lines) if ln.strip() == "Windows:"), None)
+    if head is None:
+        return None
+    indent = len(lines[head]) - len(lines[head].lstrip())
+    above: list[tuple[str, str]] = []  # (name, owner uid) of windows over the point, top first
+    for ln in lines[head + 1:]:
+        if ln.strip() and len(ln) - len(ln.lstrip()) <= indent:
+            break  # the end of the window list
+        if not (m := re.search(r"name='([^']*)'", ln)):
+            continue
+        owner = m2[1] if (m2 := re.search(r"ownerUid=(\d+)", ln)) else ""
+        if package in m[1]:
+            return next((name for name, uid in above if uid != owner), None)
+        region = _RECT.findall(ln.partition("touchableRegion=")[2].partition(", ")[0])
+        if not _PASSIVE.search(ln) and any(int(x1) <= x < int(x2) and int(y1) <= y < int(y2)
+                                           for x1, y1, x2, y2 in region):
+            above.append((re.sub(r"^Window\{\S+ \S+ (.*)\}$", r"\1", m[1]), owner))
+    return None
+
+
 def typing_state() -> tuple[str | None, bool | None]:
     """(app in front, whether the on-screen keyboard is up) in one round trip: cheap signs of where typing went."""
     try:
