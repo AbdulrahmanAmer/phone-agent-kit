@@ -54,9 +54,15 @@ phone-device-check      # chip, RAM, storage, GPU, battery, temperatures, model 
 phone-bridge adb-pair PORT CODE   # once, with Wireless debugging on (docs/BRIDGE.md)
 phone-bridge adb-connect PORT     # only if it can't find the connect port by itself
 phone-bridge start      # Claude Code can now run `phone status`, `phone dnd on`, ...
-phone-bridge start --mcp          # also serve the custom connector through a tunnel
+phone-bridge start --mcp          # also serve the custom connector through a tunnel, with a watchdog
+phone-bridge boot on              # start it all when the phone starts (Termux:Boot)
+phone-bridge named phone.example.com   # optional: a fixed address on your own Cloudflare domain
 phone-bridge kill       # kill switch
 ```
+
+Without a domain, the connector address survives network drops but changes when the phone
+restarts, Termux is closed, or Cloudflare drops the quick tunnel; you then re-add the connector
+once. With a domain on Cloudflare it never changes. See docs/CONNECTOR.md, "Keep the address".
 
 ## Phase 0 success test (Gate 0)
 
@@ -168,14 +174,16 @@ On a Linux machine, not on a phone:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 65 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 75 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
   their notifications, the change log reaching `git log`, terminals in tmux, real-phone
   cases (adb gone, screen off or locked, slow or missing apps, Termux in front, no text
   field, a dying or stuck adb shell, a dropped tunnel, many calls at once, a failing
-  notification, `phone-bridge doctor`),
+  notification, `phone-bridge doctor`), the watchdog (a dead bridge restarts, a dead address
+  is reported once and cloudflared is never stopped over it), boot start, the named tunnel
+  touching only its own hostname,
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
   and MCP itself.

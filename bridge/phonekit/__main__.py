@@ -1,7 +1,10 @@
 """phone-bridge: run and control the bridge from Termux.
 
   start [--mcp] [--tunnel quick|named|none]   start the bridge (and the connector)
-  stop                                        stop it
+  stop                                        stop it (and its watchdog)
+  retunnel                                    new tunnel and pairing code, bridge untouched
+  boot on|off                                 start the bridge when the phone starts (Termux:Boot)
+  named HOSTNAME | named off                  a fixed address on your own Cloudflare domain, or back to quick
   kill                                        kill switch: stop everything, sign every client out
   status | check | pair | approve ID | deny ID | pending | token new|off | log [N] | policy
   doctor                                      try each live path on this phone once, with timings
@@ -26,38 +29,56 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-from . import actions, approvals, audit, core, jobs, oauth, sandboxfs, spool, system, terminal, tunnel
-from .config import ASK_OFF, BRIDGE, CONFIG_FILE, KINDS, SANDBOX, level, private_dir, settings
+from . import actions, approvals, audit, core, jobs, oauth, sandboxfs, spool, system, terminal, tunnel, watch
+from .config import ASK_OFF, BRIDGE, CONFIG_FILE, KINDS, PREFIX, SANDBOX, level, private_dir, set_server, settings
 from .server import base_url, make_server
 
 PID, LOG = BRIDGE / "serve.pid", BRIDGE / "serve.log"
+WATCH_PID, WATCH_LOG = BRIDGE / "watch.pid", BRIDGE / "watch.log"
+BOOT_FILE = Path.home() / ".termux/boot/phone-bridge"
 
 
-def _pid() -> int | None:
-    """The bridge daemon's pid, or None. A reused pid that isn't the bridge doesn't count."""
+def _pid(role: str = "serve") -> int | None:
+    """The pid of the daemon (serve) or its watchdog (watch), or None. A reused pid doesn't count."""
     try:
-        pid = int(PID.read_text())
+        pid = int((PID if role == "serve" else WATCH_PID).read_text())
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except (OSError, ValueError):
         return None
-    return pid if b"phonekit" in argv and b"serve" in argv else None
+    return pid if b"phonekit" in argv and role.encode() in argv else None
 
 
-def _stop_daemon(grace: float = 10) -> bool:
-    """Stop the daemon and wait until it's gone, forcing it after `grace` seconds."""
-    if not (pid := _pid()):
-        PID.unlink(missing_ok=True)
+def _stop_daemon(role: str = "serve", grace: float = 10) -> bool:
+    """Stop a daemon and wait until it's gone, forcing it after `grace` seconds."""
+    pidfile = PID if role == "serve" else WATCH_PID
+    if not (pid := _pid(role)):
+        pidfile.unlink(missing_ok=True)
         return False
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
         with suppress(ProcessLookupError):
             os.kill(pid, sig)
         deadline = time.monotonic() + wait
-        while _pid() and time.monotonic() < deadline:
+        while _pid(role) and time.monotonic() < deadline:
             time.sleep(0.2)
-        if not _pid():
+        if not _pid(role):
             break
-    PID.unlink(missing_ok=True)
+    pidfile.unlink(missing_ok=True)
     return True
+
+
+def _spawn(*args: str, log: Path = LOG) -> None:
+    """Start `phonekit ARGS` detached, in its own session, so closing the terminal doesn't stop it."""
+    with log.open("ab") as out:
+        subprocess.Popen([sys.executable, "-m", "phonekit", *args], stdout=out, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True,
+                         env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)})
+
+
+def _wake_lock(on: bool) -> None:
+    """Termux's wake lock keeps the CPU and network up with the screen off. It's one lock for all of
+    Termux, so only `stop` and `kill` release it; a daemon restarted by the watchdog never does."""
+    if system.has(cmd := "termux-wake-lock" if on else "termux-wake-unlock"):
+        system.run(cmd, check=False)
 
 
 # ---------- the daemon ----------
@@ -90,8 +111,7 @@ def serve(mcp_on: bool) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    if system.has("termux-wake-lock"):
-        system.run("termux-wake-lock", check=False)
+    _wake_lock(True)
     threads = [threading.Thread(target=spool.serve, args=(stop,), daemon=True),
                threading.Thread(target=housekeeping, args=(stop,), daemon=True)]
     httpd = None
@@ -104,9 +124,27 @@ def serve(mcp_on: bool) -> int:
     stop.wait()
     if httpd:
         httpd.shutdown()
-    if system.has("termux-wake-unlock"):
-        system.run("termux-wake-unlock", check=False)
     PID.unlink(missing_ok=True)
+    return 0
+
+
+def watchdog(mcp_on: bool) -> int:
+    """The watchdog daemon: one round a minute, see watch.py."""
+    private_dir(BRIDGE)
+    WATCH_PID.write_text(str(os.getpid()))
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    _wake_lock(True)
+    flag = ["--mcp"] if mcp_on else []
+    w = watch.Watch(daemon_alive=lambda: _pid() is not None, start_daemon=lambda: _spawn("serve", *flag), mcp=mcp_on)
+    watch.log("watchdog up")
+    while not stop.wait(60):
+        try:
+            if (did := w.tick()) != "ok":
+                watch.log(did)
+        except (system.PhoneError, OSError, ValueError) as e:  # try again next round
+            watch.log(f"round failed: {e}")
+    WATCH_PID.unlink(missing_ok=True)
     return 0
 
 
@@ -114,12 +152,10 @@ def serve(mcp_on: bool) -> int:
 def cmd_start(a: argparse.Namespace) -> int:
     mcp_on = a.mcp or settings()["server"]["mcp"]
     if _pid():
+        _ensure_watchdog(mcp_on)
         print("The bridge is already running. Use `phone-bridge stop` first to change how it runs.")
         return 1
-    with LOG.open("ab") as log:
-        subprocess.Popen([sys.executable, "-m", "phonekit", "serve", *(["--mcp"] if mcp_on else [])],
-                         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-                         env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)})
+    _spawn("serve", *(["--mcp"] if mcp_on else []))
     for _ in range(20):
         if _pid():
             break
@@ -127,7 +163,8 @@ def cmd_start(a: argparse.Namespace) -> int:
     else:
         print(f"The bridge didn't start. See {LOG}")
         return 1
-    print("Bridge running. In Ubuntu, Claude Code can use: phone help")
+    _ensure_watchdog(mcp_on)
+    print("Bridge running, with its watchdog. In Ubuntu, Claude Code can use: phone help")
     if not mcp_on:
         return 0
     mode = a.tunnel or settings()["server"]["tunnel"]
@@ -145,16 +182,70 @@ def cmd_start(a: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_watchdog(mcp_on: bool) -> None:
+    if not _pid("watch"):
+        _spawn("watch", *(["--mcp"] if mcp_on else []), log=WATCH_LOG)
+
+
+def cmd_retunnel(_: argparse.Namespace) -> int:
+    """A new tunnel (and so a new quick-tunnel address) without touching the bridge."""
+    mode = settings()["server"]["tunnel"]
+    if mode == "none":
+        print("The tunnel is off in config.toml ([server] tunnel = none).")
+        return 1
+    base = tunnel.start(mode)
+    print(f"Connector address:  {base}/mcp")
+    print(f"Pairing code:       {oauth.new_pairing_code()}   (one use, 10 minutes; new one: phone-bridge pair)")
+    if mode == "quick":
+        print("Remove the Phone connector in Claude and add it again with this address and code.")
+    return 0
+
+
+def cmd_named(a: argparse.Namespace) -> int:
+    """One-time: a named tunnel on one hostname of the owner's own domain, so the address never changes."""
+    if a.hostname == "off":
+        set_server(tunnel="quick")
+        print("Back to a quick tunnel (new address each start). Restart: phone-bridge stop; phone-bridge start --mcp")
+        return 0
+    url = tunnel.setup_named(a.hostname)
+    set_server(tunnel="named", tunnel_name="phone-kit", public_url=url, mcp=True)
+    print(f"Named tunnel ready on {url}: one DNS record for that hostname, nothing else on the domain changed.\n"
+          "Start it: phone-bridge stop; phone-bridge start --mcp   (the address stays the same from now on)")
+    return 0
+
+
+def cmd_boot(a: argparse.Namespace) -> int:
+    """Start the bridge (and its watchdog) when the phone starts. Needs the Termux:Boot app, opened once."""
+    if a.state == "off":
+        BOOT_FILE.unlink(missing_ok=True)
+        print("Off: the bridge no longer starts with the phone.")
+        return 0
+    BOOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    mcp = " --mcp" if settings()["server"]["mcp"] or tunnel.running() else ""
+    BOOT_FILE.write_text(f"#!{PREFIX}/bin/sh\n"
+                         f"{PREFIX}/bin/termux-wake-lock\n"
+                         "sleep 30  # let Wi-Fi or mobile data come up first\n"
+                         f"exec {PREFIX}/bin/phone-bridge start{mcp}\n")
+    BOOT_FILE.chmod(0o755)
+    print("On: the bridge starts about 30 s after the phone starts. Open the Termux:Boot app once so Android\n"
+          "lets it run. After a restart a quick tunnel has a new address: you'll get a notice to re-add it.")
+    return 0
+
+
 def cmd_stop(_: argparse.Namespace) -> int:
+    _stop_daemon("watch")  # first, so it doesn't start the bridge again
     tunnel.stop()
     print("Stopped the bridge." if _stop_daemon() else "The bridge wasn't running.")
+    _wake_lock(False)
     return 0
 
 
 def cmd_kill(_: argparse.Namespace) -> int:
     """Kill switch: cut the tunnel, stop the bridge, close its terminals, sign everyone out."""
+    _stop_daemon("watch")
     tunnel.stop()
     _stop_daemon()
+    _wake_lock(False)
     with suppress(system.PhoneError):
         terminal.stop_all()
     oauth.revoke_all()
@@ -170,6 +261,8 @@ def cmd_kill(_: argparse.Namespace) -> int:
 def cmd_status(_: argparse.Namespace) -> int:
     cfg, auth = settings(), oauth.summary()
     print(f"Bridge:          {'running' if _pid() else 'stopped'}")
+    print(f"Watchdog:        {'running' if _pid('watch') else 'stopped'}")
+    print(f"Start at boot:   {'on' if BOOT_FILE.exists() else 'off'}")
     print(f"Tunnel:          {'up, ' + base_url() + '/mcp' if tunnel.running() else 'down'}")
     print(f"Signed-in apps:  {auth['signed_in']}  (fixed token {'on' if auth['fixed_token'] else 'off'})")
     print(f"Terminals:       {', '.join(terminal.names()) or 'none'}")
@@ -251,16 +344,31 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
         held, exempt = (int(n) for n in [*out.split(), "0", "0"][:2])
         if not exempt:
             raise system.PhoneError("Termux is battery-optimized; set it to Unrestricted in its app info")
-        return f"wake lock {'held' if held else 'not held (the bridge takes it while running)'}, battery: unrestricted"
+        if not held and _pid():
+            raise system.PhoneError("wake lock not held while the bridge runs; run: termux-wake-lock")
+        return f"wake lock {'held' if held else 'not held (the bridge takes it)'}, battery: unrestricted"
 
     def bridge() -> str:
         if not _pid():
             raise system.PhoneError("stopped. Start it with: phone-bridge start --mcp")
-        return f"running, tunnel {'up' if tunnel.running() else 'down'}"
+        if not _pid("watch"):
+            raise system.PhoneError("running, but its watchdog isn't. Run: phone-bridge start --mcp")
+        return f"running with its watchdog, tunnel {'up' if tunnel.running() else 'down'}"
 
-    return [("bridge", bridge), ("adb", adb), ("adb shell", shell), ("screen", screen), ("screenshot", screenshot),
-            ("keys", keys), ("screen reading", reading), ("tmux terminal", tmux), ("termux-api", termux_api),
-            ("stays awake", awake)]
+    def public() -> str:  # the way Claude comes in; prints the status only, never the address
+        cfg = settings()["server"]
+        if not cfg["mcp"] and not tunnel.running():
+            return "connector off"
+        if not tunnel.running():
+            raise system.PhoneError("tunnel down. Run: phone-bridge retunnel")
+        if (code := watch.probe(base_url() + watch.META)) != 200:
+            raise system.PhoneError(f"answers {code or 'nothing'} (530 = Cloudflare can't reach the tunnel yet; "
+                                    "it retries by itself. If it stays: phone-bridge retunnel)")
+        return "answers 200"
+
+    return [("bridge", bridge), ("public address", public), ("adb", adb), ("adb shell", shell),
+            ("screen", screen), ("screenshot", screenshot), ("keys", keys), ("screen reading", reading),
+            ("tmux terminal", tmux), ("termux-api", termux_api), ("stays awake", awake)]
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -417,8 +525,14 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_start)
     for name, fn in (("stop", cmd_stop), ("kill", cmd_kill), ("status", cmd_status), ("check", cmd_check),
                      ("pair", cmd_pair), ("pending", cmd_pending), ("policy", cmd_policy),
-                     ("doctor", cmd_doctor)):
+                     ("doctor", cmd_doctor), ("retunnel", cmd_retunnel)):
         sub.add_parser(name).set_defaults(fn=fn)
+    nm = sub.add_parser("named")
+    nm.add_argument("hostname", help="e.g. phone.example.com, or off")
+    nm.set_defaults(fn=cmd_named)
+    bt = sub.add_parser("boot")
+    bt.add_argument("state", choices=("on", "off"))
+    bt.set_defaults(fn=cmd_boot)
     ap = sub.add_parser("approvals")
     ap.add_argument("state", nargs="?", choices=("on", "off"))
     ap.set_defaults(fn=cmd_approvals)
@@ -446,6 +560,9 @@ def main(argv: list[str] | None = None) -> int:
     sv = sub.add_parser("serve")  # internal: the daemon
     sv.add_argument("--mcp", action="store_true")
     sv.set_defaults(fn=lambda a: serve(a.mcp))
+    wd = sub.add_parser("watch")  # internal: the watchdog
+    wd.add_argument("--mcp", action="store_true")
+    wd.set_defaults(fn=lambda a: watchdog(a.mcp))
     jr = sub.add_parser("job-run")  # internal: one detached job
     jr.add_argument("id")
     jr.set_defaults(fn=lambda a: jobs.run(a.id))

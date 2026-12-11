@@ -124,7 +124,10 @@ change is in the change log (`git log -- .phone` in `/root/phone`).
 
 ```
 phone-bridge start [--mcp] [--tunnel quick|named|none]   start (with the connector)
-phone-bridge stop                stop the bridge and the tunnel
+phone-bridge stop                stop the bridge, its watchdog and the tunnel
+phone-bridge retunnel            new tunnel and pairing code; the bridge keeps running
+phone-bridge boot on | off       start the bridge when the phone starts (Termux:Boot)
+phone-bridge named HOST | off    fixed address on your own Cloudflare domain, or back to quick
 phone-bridge doctor              try each live path once (adb, screen, keys, tmux, Termux:API,
                                  wake lock) and print PASS or FAIL with its time
 phone-bridge kill                kill switch: tunnel, bridge and terminals off,

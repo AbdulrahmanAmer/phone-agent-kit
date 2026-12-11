@@ -25,7 +25,8 @@ _log_lock = threading.Lock()
 
 def base_url() -> str:
     """Public address: the named tunnel's from config, else the quick tunnel's, else local."""
-    if url := settings()["server"]["public_url"]:
+    cfg = settings()["server"]
+    if cfg["tunnel"] == "named" and (url := cfg["public_url"]):
         return url.rstrip("/")
     try:
         return (BRIDGE / "public_url").read_text().strip().rstrip("/")

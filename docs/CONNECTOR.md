@@ -53,43 +53,59 @@ or the pairing code, so you can share its output:
 
 ## 3. Keep the address
 
-The tunnel uses HTTP/2 by default (`[server] protocol`), since mobile networks often drop QUIC.
+Two ways, both free. Pick one.
 
-A **quick tunnel** needs no account, but its address changes every time the bridge starts,
-and Cloudflare gives it no uptime guarantee. After each restart, remove the connector and add
-it with the new address (and a new pairing code).
+### A. Quick tunnel (no domain needed, the default)
 
-For a fixed address, use a **named tunnel** (free Cloudflare account and a domain you own):
+`phone-bridge start --mcp` starts the bridge, the tunnel and a **watchdog**. The address lives as
+long as the cloudflared process lives:
 
-```bash
-cloudflared tunnel login
-cloudflared tunnel create phone
-cloudflared tunnel route dns phone phone.example.com
-```
+- **Network drops** (Wi-Fi off, mobile data gone, switching networks, for seconds or minutes) don't
+  change it. cloudflared reconnects by itself and keeps retrying forever; Claude's calls fail only
+  while the phone is offline.
+- The watchdog checks once a minute. It restarts the bridge if it died (the address stays), never
+  stops cloudflared over errors, and sends a notice (with no address in it) when the public address
+  has been dead for 5 minutes, and again when it's back.
+- `phone-bridge boot on` starts everything about 30 s after the phone starts (needs the
+  Termux:Boot app, opened once). The wake lock keeps Termux running with the screen off.
 
-`~/.cloudflared/config.yml`:
+**What still changes the address**, so you remove and re-add the connector:
 
-```yaml
-tunnel: phone
-credentials-file: /data/data/com.termux/files/home/.cloudflared/<tunnel-id>.json
-ingress:
-  - hostname: phone.example.com
-    service: http://127.0.0.1:8765
-  - service: http_status:404
-```
+- the phone restarts (Termux:Boot brings the bridge back, with a new address and a notice);
+- Termux is force-closed, or Android kills it;
+- `phone-bridge stop`, `kill` or `retunnel`;
+- Cloudflare drops the quick tunnel. Quick tunnels are for testing and have no uptime guarantee,
+  so this can happen without warning.
 
-Then in `~/.phone-kit/bridge/config.toml`:
+After any of these: `phone-bridge status` shows the new address on the phone, `phone-bridge pair`
+gives a code, then remove and re-add the connector. `phone-bridge retunnel` makes a new tunnel by hand.
 
-```toml
-[server]
-mcp = true
-tunnel = "named"
-tunnel_name = "phone"
-public_url = "https://phone.example.com"
-```
+Things that help it last: Termux's battery use set to Unrestricted; Termux locked in recent apps;
+on Android 12 and later, **Developer options > Disable child process restrictions** (the "phantom
+process killer" otherwise stops background processes); HTTP/2 (the default here), since mobile
+networks often drop QUIC.
 
-and `phone-bridge start`. The connector keeps working across restarts; Claude refreshes its
-sign-in by itself for 30 days.
+### B. Named tunnel on your own domain (fixed address)
+
+If a domain of yours is on Cloudflare (free plan is fine), the address never changes: restarts,
+reboots and a new tunnel all keep it. Only one DNS record is added, for the hostname you pick;
+the domain's other records, like its websites, aren't touched, and the setup stops if that
+hostname already has a record.
+
+1. Once, sign in to Cloudflare: `cloudflared tunnel login`. Open the link it prints, pick the
+   domain, press **Authorize**.
+2. `phone-bridge named phone.example.com` creates the tunnel `phone-kit`, adds the one record and
+   sets `[server] tunnel = "named"`.
+3. `phone-bridge stop; phone-bridge start --mcp`, then add the connector with
+   `https://phone.example.com/mcp` one last time.
+
+`phone-bridge named off` goes back to quick tunnels.
+
+**Optional extra lock: Cloudflare Access.** The connector already needs your pairing code and its
+own sign-in. To also ask for your email code, make a self-hosted Access application for
+`phone.example.com` with the path `authorize` **only**. Claude's servers call `/mcp`, `/token`,
+`/register` and `/.well-known/...` without a browser, so putting Access on the whole hostname would
+break the connector; `/authorize` is the one page you open in a browser while connecting.
 
 ## Security
 

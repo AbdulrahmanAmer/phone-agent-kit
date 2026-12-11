@@ -168,6 +168,12 @@ esac
 """,
     "cloudflared": """#!/bin/bash
 echo "cloudflared $*" >> "$CALLS"
+case "$2" in
+  list) echo '[]'; exit 0 ;;
+  create) exit 0 ;;
+  route) [ -f "$FAKE_T/dns_taken" ] && { echo "An A, AAAA, or CNAME record with that host already exists" >&2; exit 1; }
+         exit 0 ;;
+esac
 echo "INF |  https://quiet-fox-bright.trycloudflare.com  |" >&2
 [ -n "$FAKE_NO_REGISTER" ] || echo "INF Registered tunnel connection connIndex=0 location=mrs01 protocol=quic" >&2
 exec sleep 300
@@ -224,6 +230,7 @@ from phonekit import (
     system,
     terminal,
     tunnel,
+    watch,
 )
 from phonekit.__main__ import main as cli
 
@@ -945,11 +952,142 @@ class Tunnel(Base):
             tunnel.start("named")
 
 
+class Watchdog(Base):
+    """The tunnel's address must outlive network drops: the watchdog never stops cloudflared over errors."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        configure("[watch]\nnotify_after = 3\n")
+        tunnel.start("quick", wait=10)
+        self.restarts: list[int] = []
+        self.alive = True
+        self.answers: list[int | None] = []
+        self.w = watch.Watch(daemon_alive=lambda: self.alive, start_daemon=lambda: self.restarts.append(1),
+                             check=lambda url: self.answers.pop(0))
+        LOG.write_text("")
+
+    def tearDown(self) -> None:
+        tunnel.stop()
+
+    def notices(self) -> list[str]:
+        return [ln for ln in calls().splitlines() if ln.startswith("notify") and "pk-tunnel" in ln]
+
+    def test_a_dead_bridge_restarts_and_the_tunnel_stays(self) -> None:
+        pid, self.alive, self.answers = tunnel.running(), False, [200]
+        self.assertEqual(self.w.tick(), "bridge restarted")
+        self.assertEqual(self.restarts, [1])
+        self.assertEqual(tunnel.running(), pid)
+
+    def test_a_dead_address_is_reported_once_and_cloudflared_is_left_alone(self) -> None:
+        pid = tunnel.running()
+        self.answers = [530, None, 530, 530, 530, 200]
+        for _ in range(5):
+            self.w.tick()
+        self.assertEqual(tunnel.running(), pid, "a network drop must never cost the address")
+        self.assertNotIn("cloudflared tunnel", calls())
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn("unreachable", self.notices()[0])
+        self.assertEqual(self.w.tick(), "ok")
+        self.assertIn("is back", self.notices()[-1])
+        self.assertNotIn("trycloudflare", calls())
+
+    def test_a_gone_tunnel_gets_a_new_one_and_a_notice_without_the_address(self) -> None:
+        tunnel.stop()
+        self.assertIn("new quick tunnel", self.w.tick())
+        self.assertTrue(tunnel.running())
+        self.assertIn("new address", self.notices()[0])
+        self.assertNotIn("trycloudflare", "".join(self.notices()))
+
+    def test_new_tunnel_only_when_the_owner_asked_for_it(self) -> None:
+        configure("[watch]\nnotify_after = 1\nnew_tunnel_after = 2\n")
+        pid, self.answers = tunnel.running(), [530, 530]
+        self.w.tick()
+        self.assertEqual(tunnel.running(), pid)
+        self.assertIn("new quick tunnel", self.w.tick())
+        self.assertNotEqual(tunnel.running(), pid)
+
+    def test_boot_file(self) -> None:
+        with mock.patch.object(bridge_main, "BOOT_FILE", T / "boot/phone-bridge"), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli(["boot", "on"]), 0)
+            body = (T / "boot/phone-bridge").read_text()
+            self.assertIn("termux-wake-lock", body)
+            self.assertIn("phone-bridge start --mcp", body)
+            self.assertEqual(cli(["boot", "off"]), 0)
+        self.assertFalse((T / "boot/phone-bridge").exists())
+
+    def test_doctor_shows_a_dead_address_by_its_status_only(self) -> None:
+        with mock.patch.object(watch, "probe", return_value=530), redirect_stdout(io.StringIO()) as buf:
+            cli(["doctor"])
+        self.assertIn("FAIL  public address", buf.getvalue())
+        self.assertIn("answers 530", buf.getvalue())
+        self.assertNotIn("trycloudflare", buf.getvalue())
+
+
+class NamedTunnel(Base):
+    """A fixed address on the owner's own domain: one hostname, nothing else on the domain touched."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = T / "home"
+        shutil.rmtree(self.home, ignore_errors=True)
+        (self.home / ".cloudflared").mkdir(parents=True)
+        configure("[server]\nport = 8765\n\n[watch]\nnotify_after = 5\n")
+
+    def named(self, *argv: str) -> tuple[int, str]:
+        with mock.patch.dict(os.environ, HOME=str(self.home)), redirect_stdout(io.StringIO()) as out:
+            return cli(["named", *argv]), out.getvalue()
+
+    def test_needs_the_owners_cloudflare_sign_in_first(self) -> None:
+        with mock.patch.dict(os.environ, HOME=str(self.home)), redirect_stdout(io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(cli(["named", "phone.example.com"]), 1)
+        self.assertIn("cloudflared tunnel login", err.getvalue())
+
+    def test_one_hostname_routed_and_the_rest_of_the_config_kept(self) -> None:
+        (self.home / ".cloudflared/cert.pem").write_text("x")
+        code, out = self.named("phone.example.com")
+        self.assertEqual(code, 0, out)
+        self.assertIn("cloudflared tunnel create phone-kit", calls())
+        self.assertIn("cloudflared tunnel route dns phone-kit phone.example.com", calls())
+        self.assertNotIn("overwrite", calls())
+        cfg = config.settings()
+        self.assertEqual((cfg["server"]["tunnel"], cfg["watch"]["notify_after"]), ("named", 5))
+        self.assertEqual(server.base_url(), "https://phone.example.com")
+        tunnel.start("named")
+        try:
+            self.assertIn("--protocol http2 run --url http://127.0.0.1:8765 phone-kit", calls())
+        finally:
+            tunnel.stop()
+        self.assertEqual(self.named("off")[0], 0)
+        self.assertNotEqual(server.base_url(), "https://phone.example.com")
+
+    def test_a_taken_hostname_is_left_alone(self) -> None:
+        (self.home / ".cloudflared/cert.pem").write_text("x")
+        (T / "dns_taken").write_text("")
+        try:
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(self.named("www.example.com")[0], 1)
+        finally:
+            (T / "dns_taken").unlink()
+        self.assertEqual(config.settings()["server"]["tunnel"], "quick")
+
+    def test_rejects_what_isnt_a_hostname(self) -> None:
+        (self.home / ".cloudflared/cert.pem").write_text("x")
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.named("example.com; rm -rf ~")[0], 1)
+
+
 class Daemon(Base):
     def test_stop_then_start_right_away(self) -> None:
         self.assertEqual(cli(["start"]), 0)
         try:
+            for _ in range(20):
+                if bridge_main._pid("watch"):
+                    break
+                time.sleep(0.25)
+            self.assertTrue(bridge_main._pid("watch"), "start must bring up the watchdog")
             self.assertEqual(cli(["stop"]), 0)
+            self.assertIsNone(bridge_main._pid("watch"))
             self.assertEqual(cli(["start"]), 0, "start after stop must not say it's still running")
         finally:
             cli(["stop"])

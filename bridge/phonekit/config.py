@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import tomllib
 from copy import deepcopy
 from functools import cache
@@ -45,6 +47,9 @@ DEFAULTS: dict[str, Any] = {
     },
     "approvals": {"wait_seconds": 10, "expire_seconds": 300},
     "sandbox": {"isolated": True},
+    # The watchdog checks the public address once a minute. After notify_after dead minutes it tells you;
+    # after new_tunnel_after (0 = never) it starts a new tunnel, which gives a quick tunnel a new address.
+    "watch": {"notify_after": 5, "new_tunnel_after": 0},
 }
 
 
@@ -91,3 +96,21 @@ def distro_login(command: str) -> list[str]:
 def private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
+
+
+def set_server(**values: str | bool) -> None:
+    """Set keys under [server] in config.toml, keeping the rest of the file (and its comments) as it is."""
+    text = CONFIG_FILE.read_text() if CONFIG_FILE.is_file() else ""
+    if not re.search(r"(?m)^\[server\]\s*$", text):
+        text = text.rstrip() + "\n\n[server]\n"
+    head, _, rest = text.partition("[server]")
+    m = re.search(r"(?m)^\[", rest)
+    body, tail = (rest[:m.start()], rest[m.start():]) if m else (rest, "")
+    for key, value in values.items():
+        line = f"{key} = {json.dumps(value)}"
+        body, n = re.subn(rf"(?m)^{key}\s*=.*$", lambda _, line=line: line, body)
+        if not n:
+            body = body.rstrip("\n") + f"\n{line}\n\n"
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(head + "[server]" + body + tail)
+    settings.cache_clear()

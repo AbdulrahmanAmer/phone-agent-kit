@@ -41,3 +41,7 @@ expire_seconds = 300   # an unanswered request expires after this
 
 [sandbox]
 isolated = true        # Ubuntu can't see Termux's or Android's files. Keep it on.
+
+[watch]
+notify_after = 5       # minutes the public address may be dead before a notice (no address in it)
+new_tunnel_after = 0   # minutes before starting a new tunnel; 0 = never (a quick tunnel's address would change)
