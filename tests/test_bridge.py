@@ -1116,6 +1116,16 @@ class TokenTunnel(Base):
         self.assertFalse(tunnel.TOKEN.exists())
         self.assertEqual(config.settings()["server"]["tunnel"], "quick")
 
+    def test_a_restart_keeps_the_last_runs_log(self) -> None:
+        tunnel.start("quick")
+        tunnel.LOG.write_text("ERR the evidence\n")
+        tunnel.start("quick")
+        try:
+            self.assertIn("the evidence", tunnel.LOG.with_suffix(".log.1").read_text())
+            self.assertNotIn("the evidence", tunnel.LOG.read_text())
+        finally:
+            tunnel.stop()
+
     def test_a_restart_by_the_watchdog_uses_the_token_too(self) -> None:
         self.assertEqual(self.named("phone.example.com", "--token", pasted=self.SECRET)[0], 0)
         tunnel.start(config.settings()["server"]["tunnel"])

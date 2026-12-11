@@ -50,6 +50,8 @@ def start(mode: str, wait: float = 30) -> str:
             cmd, env = _named_cmd(base, cfg)
         case _:
             raise ValueError(f"Unknown tunnel {mode}")
+    with suppress(FileNotFoundError):  # keep the last run's log: it holds why that tunnel failed
+        LOG.replace(LOG.with_suffix(".log.1"))
     with LOG.open("wb") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 start_new_session=True, env={**os.environ, **env})
