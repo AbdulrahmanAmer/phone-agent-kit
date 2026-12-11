@@ -1,7 +1,8 @@
 """The OK step: a phone notification with Allow and Deny that only the owner can press.
 
 Neither Claude channel can approve anything: approvals are files in Termux's private
-folder, changed only by `phone-bridge approve|deny`, which the notification buttons run.
+folder, changed only by `phone-bridge approve|deny`, which the notification buttons run
+(see system.bridge_cmd).
 """
 
 from __future__ import annotations

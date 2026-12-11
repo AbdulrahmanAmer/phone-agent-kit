@@ -293,7 +293,15 @@ class OkStep(Base):
         self.assertEqual(r.code, 0, r.text)
         self.assertIn("set_dnd priority", calls())
         self.assertIn("--button1 Allow", calls())
-        self.assertRegex(calls(), r"phone-bridge approve [0-9a-f]{6}")
+        self.assertRegex(calls(), r"phonekit approve [0-9a-f]{6}")
+
+    def test_allow_button_works_without_termux_setup(self) -> None:
+        """Termux runs a button's command with a bare environment: no PATH, no termux-exec."""
+        req = approvals.ask("mcp", "tap", {"x": 1, "y": 2}, "Tap (x 1, y 2)")
+        line = system.bridge_cmd("approve", req.id)
+        subprocess.run(["/bin/sh", "-c", line], env={}, check=True, timeout=30)
+        self.assertEqual(approvals.load(req.id).state, "approved")
+        self.assertIn(f"{req.id} Tap (x 1, y 2): approved", (config.BRIDGE / "buttons.log").read_text())
 
     def test_deny_does_nothing(self) -> None:
         configure("[approvals]\nwait_seconds = 5\n")

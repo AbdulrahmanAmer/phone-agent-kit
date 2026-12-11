@@ -53,6 +53,8 @@ then `phone-bridge stop && phone-bridge start`. `phone-bridge policy` shows what
   **Deny**. Nothing happens until you press Allow. If you take longer than 10 seconds, Claude
   is told it's waiting and can check again later with `approval_check`. Requests expire
   after 5 minutes and run at most once.
+  If tapping Allow does nothing, run `phone-bridge approve ID` in Termux (the ID is in the
+  notification), and see `~/.phone-kit/bridge/buttons.log` for what the button ran.
 - **Blocked apps.** While a banking, wallet, payment, crypto, authenticator or password app
   is in front, screenshots, reading the screen, taps and typing are refused, and
   `open-app` refuses to open one. The list is in `config.toml` under `[privacy]`.

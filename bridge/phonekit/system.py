@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -212,5 +213,16 @@ def notify(nid: str, title: str, text: str, *, buttons: tuple[tuple[str, str], .
 
 
 def bridge_cmd(*args: str) -> str:
-    """A shell line that runs phone-bridge from a notification button."""
-    return shlex.join([str(PREFIX / "bin" / "phone-bridge"), *args])
+    """A shell line that runs the bridge from a notification button.
+
+    Termux runs a button's command without the usual shell setup: no PATH, and no termux-exec to
+    fix `#!/usr/bin/env` lines, so the phone-bridge script can't start there. Name python and the
+    kit's folder directly, and keep the output in buttons.log.
+    """
+    env = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", str(PREFIX / "bin")),
+           "PYTHONPATH": str(Path(__file__).parent.parent)}
+    if state := os.environ.get("PK_STATE_DIR"):
+        env["PK_STATE_DIR"] = state
+    assign = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+    return (f"{assign} {shlex.quote(sys.executable)} -m phonekit {shlex.join(args)} "
+            f">> {shlex.quote(str(BRIDGE / 'buttons.log'))} 2>&1")
