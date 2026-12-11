@@ -4,6 +4,8 @@
   stop                                        stop it
   kill                                        kill switch: stop everything, sign every client out
   status | check | pair | approve ID | deny ID | pending | token new|off | log [N] | policy
+  doctor                                      try each live path on this phone once, with timings
+  approvals on|off                            off: run without asking (blocked apps and the log stay)
   call ACTION [values]                        run an action yourself, as the owner
   adb-pair PORT CODE                          pair adb with this phone once (wireless debugging)
   adb-connect PORT                            connect by hand, if the port isn't found by itself
@@ -20,10 +22,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-from . import approvals, audit, claude_session, core, jobs, oauth, sandboxfs, spool, system, tunnel
+from . import actions, approvals, audit, core, jobs, oauth, sandboxfs, spool, system, terminal, tunnel
 from .config import ASK_OFF, BRIDGE, CONFIG_FILE, KINDS, SANDBOX, level, private_dir, settings
 from .server import base_url, make_server
 
@@ -149,17 +152,17 @@ def cmd_stop(_: argparse.Namespace) -> int:
 
 
 def cmd_kill(_: argparse.Namespace) -> int:
-    """Kill switch: cut the tunnel, stop the bridge and the Claude Code session, sign everyone out."""
+    """Kill switch: cut the tunnel, stop the bridge, close its terminals, sign everyone out."""
     tunnel.stop()
     _stop_daemon()
     with suppress(system.PhoneError):
-        claude_session.stop()
+        terminal.stop_all()
     oauth.revoke_all()
     for r in approvals.pending():
         approvals.decide(r.id, allow=False)
     audit.record("owner", "kill", {}, "ok")
     system.notify("pk-kill", "Phone bridge switched off", "Tunnel closed, clients signed out.", vibrate=False)
-    print("Kill switch done: tunnel closed, bridge and Claude Code session stopped, every client signed out.\n"
+    print("Kill switch done: tunnel closed, bridge stopped, terminals closed, every client signed out.\n"
           "Running jobs were left alone; stop one with: phone-bridge call job_stop ID")
     return 0
 
@@ -169,7 +172,7 @@ def cmd_status(_: argparse.Namespace) -> int:
     print(f"Bridge:          {'running' if _pid() else 'stopped'}")
     print(f"Tunnel:          {'up, ' + base_url() + '/mcp' if tunnel.running() else 'down'}")
     print(f"Signed-in apps:  {auth['signed_in']}  (fixed token {'on' if auth['fixed_token'] else 'off'})")
-    print(f"Claude Code session: {'running' if claude_session.running() else 'not running'}")
+    print(f"Terminals:       {', '.join(terminal.names()) or 'none'}")
     print(f"Waiting for your OK: {len(approvals.pending())}")
     running = [j for j in jobs.all_jobs() if j.state == "running"]
     print(f"Running jobs:    {len(running)}")
@@ -182,7 +185,7 @@ def cmd_status(_: argparse.Namespace) -> int:
 def cmd_check(_: argparse.Namespace) -> int:
     needs = {"termux-battery-status": "termux-api  (and the Termux:API app)", "adb": "android-tools",
              "proot-distro": "proot-distro", "cloudflared": "cloudflared  (only for the connector)",
-             "tmux": "tmux  (only for the optional Claude Code session)"}
+             "tmux": "tmux  (for the terminal tools)"}
     missing = [pkg for tool, pkg in needs.items() if not system.has(tool)]
     for pkg in missing:
         print(f"missing: pkg install {pkg}")
@@ -196,6 +199,83 @@ def cmd_check(_: argparse.Namespace) -> int:
         _check_connector()
     print("Everything else is in place." if not missing else "")
     return 0
+
+
+# ---------- doctor: each live path once, on the real phone ----------
+def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
+    def adb() -> str:
+        return f"connected ({system.Adb.serial().split(':')[0]})"
+
+    def shell() -> str:  # the persistent adb shell every tap and check goes through
+        system.Adb.shell("true")
+        return "open"
+
+    def screen() -> str:
+        front, state = system.screen_info()
+        if state != "on":
+            raise system.PhoneError(f"screen is {state or 'unknown'}; wake and unlock it, then run doctor again")
+        return f"on, {front or 'unknown app'} in front"
+
+    def screenshot() -> str:
+        img, mime = actions._capture()
+        note = "" if mime == "image/jpeg" else "  (large: pkg install python-pillow makes it small and fast)"
+        return f"{len(img) // 1024} KB {mime.split('/')[1]}{note}"
+
+    def keys() -> str:
+        system.Adb.shell("input", "keyevent", "KEYCODE_UNKNOWN")  # a key with no effect
+        return "accepted"
+
+    def reading() -> str:
+        return f"{len(actions._ui_nodes())} items read"
+
+    def tmux() -> str:
+        name = "doctor"
+        if name in terminal.names():
+            terminal.stop(name)
+        terminal.start("termux", name)
+        try:
+            if "pk-doctor-ok" not in terminal.send("echo pk-doctor-ok", name, True, 1):
+                raise system.PhoneError("typed into tmux but couldn't read it back")
+        finally:
+            terminal.stop(name)
+        return "typed and read back"
+
+    def termux_api() -> str:
+        if not (bat := system.termux_json("termux-battery-status")):
+            raise system.PhoneError("no answer: pkg install termux-api, and install the Termux:API app")
+        return f"battery {bat.get('percentage', '?')}%"
+
+    def awake() -> str:
+        out = system.Adb.shell("sh", "-c", "dumpsys power | grep -ci 'termux.*wake'; "
+                               "dumpsys deviceidle whitelist | grep -c com.termux; true")
+        held, exempt = (int(n) for n in [*out.split(), "0", "0"][:2])
+        if not exempt:
+            raise system.PhoneError("Termux is battery-optimized; set it to Unrestricted in its app info")
+        return f"wake lock {'held' if held else 'not held (the bridge takes it while running)'}, battery: unrestricted"
+
+    def bridge() -> str:
+        if not _pid():
+            raise system.PhoneError("stopped. Start it with: phone-bridge start --mcp")
+        return f"running, tunnel {'up' if tunnel.running() else 'down'}"
+
+    return [("bridge", bridge), ("adb", adb), ("adb shell", shell), ("screen", screen), ("screenshot", screenshot),
+            ("keys", keys), ("screen reading", reading), ("tmux terminal", tmux), ("termux-api", termux_api),
+            ("stays awake", awake)]
+
+
+def cmd_doctor(_: argparse.Namespace) -> int:
+    """Runs each live path once and times it. Prints no address, code or token."""
+    failed = 0
+    for label, check in _doctor_checks():
+        t = time.perf_counter()
+        try:
+            ok, detail = True, check()
+        except (system.PhoneError, ValueError, OSError) as e:
+            ok, detail = False, str(e)
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {label:15} {(time.perf_counter() - t) * 1000:6.0f} ms  {detail}")
+    print("All good." if not failed else f"{failed} check(s) failed; the hint is on each FAIL line.")
+    return 1 if failed else 0
 
 
 def _probe(url: str, method: str = "GET") -> str:
@@ -336,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--tunnel", choices=("quick", "named", "none"))
     s.set_defaults(fn=cmd_start)
     for name, fn in (("stop", cmd_stop), ("kill", cmd_kill), ("status", cmd_status), ("check", cmd_check),
-                     ("pair", cmd_pair), ("pending", cmd_pending), ("policy", cmd_policy)):
+                     ("pair", cmd_pair), ("pending", cmd_pending), ("policy", cmd_policy),
+                     ("doctor", cmd_doctor)):
         sub.add_parser(name).set_defaults(fn=fn)
     ap = sub.add_parser("approvals")
     ap.add_argument("state", nargs="?", choices=("on", "off"))

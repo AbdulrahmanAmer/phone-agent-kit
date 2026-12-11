@@ -168,11 +168,14 @@ On a Linux machine, not on a phone:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 50 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 65 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
-  their notifications, the change log reaching `git log`, the Claude Code session option,
+  their notifications, the change log reaching `git log`, terminals in tmux, real-phone
+  cases (adb gone, screen off or locked, slow or missing apps, Termux in front, no text
+  field, a dying or stuck adb shell, a dropped tunnel, many calls at once, a failing
+  notification, `phone-bridge doctor`),
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
   and MCP itself.

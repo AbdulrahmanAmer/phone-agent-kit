@@ -9,6 +9,7 @@ import html
 import json
 import threading
 import traceback
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -71,6 +72,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     # ---------- plumbing ----------
+    def handle(self) -> None:
+        with suppress(ConnectionError, TimeoutError):  # a caller that hung up gets no answer, and no traceback
+            super().handle()
+
     def parse_request(self) -> bool:
         self.__dict__.pop("_body", None)  # one handler serves every request on a kept-alive connection
         return super().parse_request()
@@ -129,7 +134,12 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return None
-        return self.rfile.read(n) if 0 <= n <= MAX_BODY else None
+        if not 0 <= n <= MAX_BODY:
+            return None
+        data = self.rfile.read(n)
+        if len(data) < n:  # the sender went away mid-request (a tunnel drop): nothing to answer
+            raise ConnectionAbortedError
+        return data
 
     def form(self) -> dict[str, str] | None:
         raw = self.body()

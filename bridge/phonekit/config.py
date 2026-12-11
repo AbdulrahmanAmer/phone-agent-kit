@@ -25,14 +25,14 @@ SANDBOX = "/root/phone"                       # inside Ubuntu
 SPOOL = "/root/.phone-bridge"                 # inside Ubuntu
 RC_SETTINGS = "/root/.phone-kit/rc-settings.json"
 LEVELS = ("allow", "ask", "deny")
-KINDS = ("read", "screen", "control", "job", "claude")
+KINDS = ("read", "screen", "control", "job")
 
 DEFAULTS: dict[str, Any] = {
     "server": {"port": 8765, "mcp": False, "tunnel": "quick", "tunnel_name": "", "public_url": ""},
     # Claude Code inside Ubuntu already asks you in Duet before each command.
-    "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow", "claude": "deny"},
+    "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow"},
     # Claude through the custom connector: OK on the phone before anything that changes it.
-    "mcp": {"read": "allow", "screen": "ask", "control": "ask", "job": "ask", "claude": "deny"},
+    "mcp": {"read": "allow", "screen": "ask", "control": "ask", "job": "ask"},
     "privacy": {
         "blocked_apps": [
             "*bank*", "*wallet*", "*pay*", "*money*", "*crypto*", "*authenticator*",

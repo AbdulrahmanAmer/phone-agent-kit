@@ -101,39 +101,21 @@ sign-in by itself for 30 days.
   stored, in `~/.phone-kit/bridge/` (owner-only files). After 20 failed tries an address is
   blocked for 10 minutes.
 - Through the connector, screen, control and job actions ask on the phone first by default.
-- **Kill switch:** `phone-bridge kill` closes the tunnel, stops the bridge and the Claude
-  Code session, signs every connected app out and denies waiting requests. To use the
+- **Kill switch:** `phone-bridge kill` closes the tunnel, stops the bridge, closes its
+  terminals, signs every connected app out and denies waiting requests. To use the
   connector again: `phone-bridge start --mcp`, then **Connect** again in Claude with a new
   pairing code.
 
-## Option: drive a Claude Code session on the phone
+## Claude Code on the phone, in a terminal
 
-Off by default. This lets Claude, through the connector, start Claude Code on the phone in
-`tmux`, type prompts into it and read its screen. It replaces Remote Control for people who
-don't want the phone signed in to the same account as Claude Duet.
+`term_start` with `where = claude` starts Claude Code in a tmux terminal inside the isolated
+sandbox; `term_run`, `term_keys` and `term_read` type into it and read it back.
 
-- The session runs in the isolated sandbox with the same ask-first settings as `phone-rc`.
+- It uses the ask-first settings from `phone-rc` when they exist.
 - It's signed in to **whichever Claude account you choose**, and uses that account's Claude
-  Code usage. You sign in yourself, once: `phone-rc login`.
-- Turn it on in `~/.phone-kit/bridge/config.toml`, then restart the bridge:
-
-  ```toml
-  [mcp]
-  claude = "ask"     # each start, prompt and keypress asks on the phone; reading doesn't
-  ```
-
-  ```bash
-  pkg install tmux
-  phone-bridge stop && phone-bridge start --mcp
-  ```
-
-- Tools: `claude_start`, `claude_send` (type a prompt and press Enter), `claude_keys` (for
-  example `1` or `escape` to answer Claude Code's own permission question), `claude_read`
-  (the last lines of its screen), `claude_stop`. With `claude = "allow"` Claude can answer
-  the session's permission questions without asking you; leave it at `ask` unless you trust
-  the task.
-- The kill switch stops the session too. You can watch it live in Termux:
-  `tmux attach -t pk-claude` (detach with Ctrl+B, then D).
+  Code usage. You sign in yourself, once, by attaching to the terminal.
+- Watch it live in Termux: `tmux attach -t pk-claude` (detach with Ctrl+B, then D). The
+  kill switch closes it.
 
 ## Which account goes where
 
@@ -141,7 +123,7 @@ don't want the phone signed in to the same account as Claude Duet.
 |---|---|---|
 | Remote Control (`phone-rc start`) | Yes, to the **same** account as Claude Duet | That account's Claude Code usage |
 | Connector, phone tools only | No | Normal chat usage of the account that added the connector |
-| Connector + Claude Code session option | Yes, to **any** account you pick | The picked account's Claude Code usage |
+| Connector + Claude Code in a terminal | Yes, to **any** account you pick | The picked account's Claude Code usage |
 
 ## Other clients
 

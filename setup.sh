@@ -111,8 +111,8 @@ termux_packages() {
   if ((SKIP_UPGRADE)); then pk_warn "Skipping pkg upgrade."; else pk_run pkg upgrade -y "${APT_KEEP_CONF[@]}"; fi
   ((CLAUDE)) || return 0
   local pkgs=() tool
-  # tool:package. The bridge needs Python, Termux:API (battery, notifications) and adb.
-  for tool in proot-distro:proot-distro python3:python termux-notification:termux-api adb:android-tools; do
+  # tool:package. The bridge needs Python, Termux:API (battery, notifications), adb and tmux.
+  for tool in proot-distro:proot-distro python3:python termux-notification:termux-api adb:android-tools tmux:tmux; do
     pk_has "${tool%%:*}" || pkgs+=("${tool#*:}")
   done
   if ((${#pkgs[@]})); then pk_run pkg install -y "${pkgs[@]}"; else pk_log "Termux packages already installed."; fi

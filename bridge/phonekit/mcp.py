@@ -34,7 +34,7 @@ def _ok(rid: Any, result: dict[str, Any]) -> dict[str, Any]:
 def tool_list() -> list[dict[str, Any]]:
     tools = []
     for a in core.visible("mcp"):
-        changes = a.kind in ("control", "job", "claude") and not a.readonly
+        changes = a.kind in ("control", "job") and not a.readonly
         tools.append({"name": a.name, "title": a.title, "description": a.desc, "inputSchema": a.schema(),
                       "annotations": {"title": a.title, "readOnlyHint": not changes,
                                       "destructiveHint": changes, "openWorldHint": False}})

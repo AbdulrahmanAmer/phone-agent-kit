@@ -40,10 +40,22 @@ Claude through the connector ──MCP──────┘        │  rules, O
 | Kind | Actions | Claude Code (`phone`) | Connector |
 |---|---|---|---|
 | read | `overview`, `status`, `apps`, `job-status`, `job-wait`, `job-list`, `actions-log`, `notify-me` | allow | allow |
-| screen | `screenshot`, `screen-text` | allow | ask |
+| read | `term-read` (a terminal's last lines) | allow | allow |
+| screen | `screenshot` (returns the picture), `screen-text` | allow | ask |
 | control | `tap`, `tap-text`, `swipe`, `type-text`, `key`, `open-app`, `open-chat`, `dnd`, `brightness` | allow | ask |
-| job | `job-start`, `job-stop` | allow | ask |
-| claude | `claude-start`, `claude-send`, `claude-keys`, `claude-read`, `claude-stop` | deny | deny |
+| job | `job-start`, `job-stop`, `term-start`, `term-run`, `term-keys`, `term-stop` | allow | ask |
+
+Every action answers with what it can show: **Done** when it checked the result (for example
+`open-app` sees the app in front), **Sent** when Android accepted it but nothing can confirm
+the app took it (pass `screenshot=true` to see), or **Failed** with the reason, such as the
+screen being off or locked. Taps, keys and checks share one open adb shell, so they don't
+start adb each time.
+
+**Terminals.** `term-start` opens a tmux terminal inside the isolated Ubuntu sandbox:
+`ubuntu` for a shell, or `claude` to start Claude Code in one step. `term-run` types and
+presses Enter, `term-keys` presses keys like `1`, `enter` or `ctrl-c`, and both return the
+terminal's screen, so Claude sees what happened instead of guessing. Watch one in Termux with
+`tmux attach -t pk-claude` (detach with Ctrl+B, then D). They need `pkg install tmux`.
 
 Claude Code is set to **allow** because it already asks you in Claude Duet before every
 command it runs. Change any level in `~/.phone-kit/bridge/config.toml` (allow, ask, deny),
@@ -113,7 +125,9 @@ change is in the change log (`git log -- .phone` in `/root/phone`).
 ```
 phone-bridge start [--mcp] [--tunnel quick|named|none]   start (with the connector)
 phone-bridge stop                stop the bridge and the tunnel
-phone-bridge kill                kill switch: tunnel, bridge and Claude Code session off,
+phone-bridge doctor              try each live path once (adb, screen, keys, tmux, Termux:API,
+                                 wake lock) and print PASS or FAIL with its time
+phone-bridge kill                kill switch: tunnel, bridge and terminals off,
                                  every connected app signed out, waiting requests denied
 phone-bridge status | check | policy | log [N] | pending
 phone-bridge approve ID | deny ID        what the notification buttons run

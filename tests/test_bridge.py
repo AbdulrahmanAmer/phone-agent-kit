@@ -51,13 +51,18 @@ UI = """<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">
 <node text="Hello there" clickable="false" bounds="[100,500][980,600]"/></node></hierarchy>"""
 
 FAKES = {
+    # adb as the bridge uses it: one-shot commands, and the long-lived `adb -s S shell` reading commands
+    # from stdin, each ending with `; echo MARK$?`. Files in FAKE_T set the phone's state.
     "adb": f"""#!{sys.executable}
-import os, sys
+import os, re, sys, time
 a = sys.argv[1:]
-open(os.environ["CALLS"], "a").write("adb " + " ".join(a) + "\\n")
 T = os.environ["FAKE_T"]
+log = lambda line: open(os.environ["CALLS"], "a").write(line + "\\n")
+has = lambda f: os.path.exists(T + "/" + f)
+read = lambda f, d="": open(T + "/" + f).read().strip() if has(f) else d
+log("adb " + " ".join(a))
 devs = open(T + "/adb_devices").read().splitlines()
-listen = open(T + "/adb_listen").read().strip() if os.path.exists(T + "/adb_listen") else ""
+listen = read("adb_listen")
 if a[:1] == ["devices"]:
     print("List of devices attached"); print("\\n".join(devs)); sys.exit()
 if a[:1] in (["connect"], ["disconnect"]):
@@ -69,26 +74,67 @@ if a[:1] == ["pair"]:
     print("Successfully paired to " + a[1]); sys.exit()
 if a[:2] == ["mdns", "services"]:
     print("List of discovered mdns services")
-    if os.path.exists(T + "/mdns"):
-        print(open(T + "/mdns").read().strip())
+    if has("mdns"):
+        print(read("mdns"))
     sys.exit()
-if a[:1] == ["-s"]:
-    a = a[2:]
+serial = a[1] if a[:1] == ["-s"] else ""
+a = a[2:] if a[:1] == ["-s"] else a
+if not any(d.startswith(serial + "\\t") and d.endswith("device") for d in devs):
+    print("error: device '" + serial + "' not found", file=sys.stderr); sys.exit(1)
+
+
+def front() -> str:
+    later = read("front_at").split()  # "pkg epoch": the app comes to the front at that time (slow launch)
+    if later and time.time() >= float(later[1]):
+        open(T + "/front", "w").write(later[0]); os.remove(T + "/front_at")
+    return read("front")
+
+
+def shell(cmd: str) -> int:
+    if cmd.startswith("sleep"):
+        time.sleep(float(cmd.split()[1]))
+    if "deviceidle" in cmd:  # doctor: wake locks held by Termux, then whether it's exempt from battery limits
+        print("1"); print("0" if has("optimized") else "1"); return 0
+    if has("input_fails") and cmd.startswith("input"):
+        print("Exception occurred while executing 'tap'"); return 255
+    if "dumpsys window" in cmd or "dumpsys power" in cmd:
+        print("  mCurrentFocus=Window{{4f2a u0 " + front() + "/" + front() + ".Main}}")
+        state = read("screen", "on")
+        print("  mWakefulness=" + ("Asleep" if state == "off" else "Awake"))
+        print("    mDreamingLockscreen=" + ("true" if state == "locked" else "false"))
+    if "input_method" in cmd:
+        print("  mInputShown=" + ("false" if has("no_keyboard") else "true"))
+    if "resolve-activity" in cmd:
+        pkg = cmd.split()[-1]
+        print("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false")
+        print({{"org.telegram.messenger": "org.telegram.messenger/org.telegram.ui.LaunchActivity",
+               "com.android.chrome": "com.android.chrome/com.google.android.apps.chrome.Main"}}.get(pkg,
+              "No activity found"))
+    elif cmd.startswith("am start"):
+        comp = cmd.split()[3]
+        print("Starting: Intent {{ cmp=" + comp + " }}")
+        if not has("launch_never"):
+            delay = float(read("launch_delay", "0"))
+            open(T + "/front_at", "w").write(comp.split("/")[0] + " " + str(time.time() + delay))
+    return 0
+
+
+if a == ["shell", "-T"]:  # the persistent shell (no terminal)
+    if has("shell_dies"):
+        sys.exit(0)
+    for line in sys.stdin:
+        m = re.fullmatch(r"(.*) </dev/null 2>&1; echo (\\S+)\\$\\?\\n", line)
+        log("adb -s " + serial + " shell " + m[1])
+        code = shell(m[1])
+        print(m[2] + str(code), flush=True)
+    sys.exit()
 cmd = " ".join(a[1:])
 if a[:1] == ["exec-out"] and "screencap" in cmd:
-    sys.stdout.buffer.write({PNG!r})
+    sys.stdout.buffer.write(b"" if has("screencap_empty") else {PNG!r})
 elif a[:1] == ["exec-out"] and "uiautomator" in cmd:
     sys.stdout.write({UI!r} + "UI hierchary dumped to: /dev/tty")
-elif "resolve-activity" in cmd:
-    pkg = cmd.split()[-1]
-    print("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false")
-    print({{"org.telegram.messenger": "org.telegram.messenger/org.telegram.ui.LaunchActivity",
-           "com.android.chrome": "com.android.chrome/com.google.android.apps.chrome.Main"}}.get(pkg, "No activity found"))
-elif cmd.startswith("am start"):
-    print("Starting: Intent {{ cmp=" + cmd.split()[3] + " }}")
-elif "dumpsys window" in cmd:
-    front = open(os.environ["FAKE_T"] + "/front").read().strip()
-    print("  mCurrentFocus=Window{{4f2a u0 " + front + "/" + front + ".Main}}")
+else:
+    sys.exit(shell(cmd))
 """,
     "getprop": '#!/bin/sh\n[ "$1" = service.adb.tls.port ] && [ -f "$FAKE_T/tls_port" ] && cat "$FAKE_T/tls_port"\n'
                'exit 0',
@@ -96,7 +142,8 @@ elif "dumpsys window" in cmd:
                              '"temperature": 33.4, "plugged": "UNPLUGGED"}\'',
     # With notify_hang, it stalls like termux-api when the app doesn't answer, with a helper holding the pipes.
     "termux-notification": '#!/bin/sh\necho "notify $*" >> "$CALLS"\n'
-                           '[ -f "$FAKE_T/notify_hang" ] && { sleep 300 & wait; }\nexit 0',
+                           '[ -f "$FAKE_T/notify_hang" ] && { sleep 300 & wait; }\n'
+                           '[ -f "$FAKE_T/notify_fail" ] && { echo "Termux:API is not installed" >&2; exit 1; }\nexit 0',
     "termux-notification-remove": '#!/bin/sh\necho "notify-remove $*" >> "$CALLS"',
     "am": '#!/bin/sh\necho "am $*" >> "$CALLS"\necho "Starting: Intent"',
     "pm": '#!/bin/sh\nprintf "package:com.android.chrome\\npackage:com.whatsapp\\npackage:com.mybank.app\\n'
@@ -109,12 +156,14 @@ HOME="$FAKE_ROOTFS/root" exec bash -c "$s"
 """,
     "tmux": """#!/bin/bash
 echo "tmux $*" >> "$CALLS"
-up="$FAKE_T/tmux.up"
+s() { local t="${1#=}"; t="${t%:}"; echo "$FAKE_T/tmux.$t"; }
 case "$1" in
-  has-session) [[ -e "$up" ]] ;;
-  new-session) touch "$up" ;;
-  kill-session) rm -f "$up" ;;
-  capture-pane) printf 'Claude Code\\n> ready\\n' ;;
+  has-session) [[ -e "$(s "$3")" ]] ;;
+  new-session) printf 'started\\n' > "$(s "$4")" ;;
+  kill-session) rm -f "$(s "$3")" ;;
+  list-sessions) for f in "$FAKE_T"/tmux.*; do [[ -e "$f" ]] && echo "${f##*/tmux.}"; done; true ;;
+  send-keys) f="$(s "$3")"; [[ -e "$f" ]] || exit 1; shift 3; [[ "$1" == -l ]] && shift 2; echo "$*" >> "$f" ;;
+  capture-pane) cat "$(s "$5")" ;;
 esac
 """,
     "cloudflared": """#!/bin/bash
@@ -173,6 +222,7 @@ from phonekit import (
     server,
     spool,
     system,
+    terminal,
     tunnel,
 )
 from phonekit.__main__ import main as cli
@@ -250,7 +300,7 @@ class Controls(Base):
     def test_open_app_goes_through_adb(self) -> None:
         """Termux's own am can't resolve other apps' start screens on newer Android; the adb shell can."""
         r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
-        self.assertEqual((r.code, r.text), (0, "Opened org.telegram.messenger."))
+        self.assertEqual((r.code, r.text), (0, "Done: org.telegram.messenger is in front."))
         self.assertIn("am start -n org.telegram.messenger/org.telegram.ui.LaunchActivity", calls())
         self.assertNotIn("\nam start", calls())  # not Termux's own am
         r = core.call("local", "open_app", {"package": "com.example.nothing"})
@@ -280,9 +330,10 @@ class Policy(Base):
     def test_deny_hides_and_refuses(self) -> None:
         names = {a.name for a in core.visible("mcp")}
         self.assertIn("status", names)
-        self.assertNotIn("claude_send", names)
-        r = core.call("mcp", "claude_send", {"text": "hi"})
-        self.assertIn("turned off", r.text)
+        configure('[mcp]\njob = "deny"\n')
+        names = {a.name for a in core.visible("mcp")}
+        self.assertNotIn("term_run", names)
+        self.assertIn("turned off", core.call("mcp", "term_run", {"text": "hi"}).text)
 
     def test_bad_level_fails_loudly(self) -> None:
         configure('[mcp]\ncontrol = "yes please"\n')
@@ -416,28 +467,161 @@ class Jobs(Base):
         self.assertIn("Phone bridge: Phone actions and job results", log)
 
 
-class ClaudeSession(Base):
-    def test_off_by_default_then_opt_in(self) -> None:
-        self.assertIn("turned off", core.call("mcp", "claude_start").text)
-        configure('[mcp]\nclaude = "allow"\n')
-        self.assertIn("Started", core.call("mcp", "claude_start").text)
-        self.assertRegex(calls(), r"tmux new-session -d -s pk-claude .*--isolated .*exec claude --settings")
-        core.call("mcp", "claude_send", {"text": "list files"})
-        self.assertIn("tmux send-keys -t pk-claude -l -- list files", calls())
-        self.assertEqual(core.call("mcp", "claude_keys", {"keys": ["1", "enter"]}).code, 0)
-        self.assertEqual(core.call("mcp", "claude_keys", {"keys": ["rm -rf"]}).code, 1)
-        self.assertIn("> ready", core.call("mcp", "claude_read").text)
+class Terminals(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        for f in T.glob("tmux.*"):
+            f.unlink()
+
+    def test_claude_in_one_call_then_type_and_read_back(self) -> None:
+        r = core.call("mcp", "term_start", {"where": "claude"}, approved=True)
+        self.assertIn("tmux attach -t pk-claude", r.text)
+        self.assertRegex(calls(), r"tmux new-session -d -s pk-claude .*--isolated .*claude \$s; exec bash -i")
+        r = core.call("mcp", "term_run", {"text": "list files", "wait": 0}, approved=True)
+        self.assertIn("tmux send-keys -t =pk-claude: -l -- list files", calls())
+        self.assertIn("tmux send-keys -t =pk-claude: Enter", calls())
+        self.assertIn("list files", r.text)  # read back from the terminal, not assumed
+        self.assertEqual(core.call("mcp", "term_keys", {"keys": ["1", "enter"], "wait": 0}, approved=True).code, 0)
+        self.assertEqual(core.call("mcp", "term_keys", {"keys": ["rm -rf"]}, approved=True).code, 1)
         cli(["kill"])
-        self.assertIn("tmux kill-session -t pk-claude", calls())
+        self.assertIn("tmux kill-session -t =pk-claude", calls())
+
+    def test_connector_terminals_stay_in_the_sandbox(self) -> None:
+        r = core.call("mcp", "term_start", {"where": "termux"}, approved=True)
+        self.assertEqual(r.code, 1)
+        self.assertNotIn("new-session", calls())
 
     def test_reading_needs_no_ok_but_typing_does(self) -> None:
-        configure('[mcp]\nclaude = "ask"\n[approvals]\nwait_seconds = 0\n')
-        core.call("mcp", "claude_start")  # asks first: not started
+        configure("[approvals]\nwait_seconds = 0\n")
+        core.call("mcp", "term_start", {"where": "ubuntu"})  # asks first: not started
         self.assertNotIn("new-session", calls())
-        (T / "tmux.up").touch()
-        self.assertEqual(core.call("mcp", "claude_read").code, 0)
-        self.assertEqual(core.call("mcp", "claude_send", {"text": "x"}).code, 4)
-        (T / "tmux.up").unlink()
+        core.call("local", "term_start", {"where": "ubuntu"})
+        self.assertEqual(core.call("mcp", "term_read").code, 0)
+        self.assertEqual(core.call("mcp", "term_run", {"text": "x"}).code, 4)
+
+    def test_missing_session_and_missing_tmux(self) -> None:
+        r = core.call("local", "term_read", {"name": "nope"})
+        self.assertEqual(r.code, 1)
+        self.assertIn("None is running", r.text)
+        with mock.patch.object(terminal, "has", return_value=False):
+            self.assertIn("pkg install tmux", core.call("local", "term_start", {"where": "ubuntu"}).text)
+        core.call("local", "term_start", {"where": "ubuntu"})
+        core.call("local", "term_start", {"where": "claude"})
+        self.assertIn("Say which terminal. Running: claude, ubuntu", core.call("local", "term_read").text)
+
+
+class Scenarios(Base):
+    """What happens on a real phone: each case must end in an honest Done, Sent or Failed."""
+
+    def flag(self, name: str, text: str = "") -> None:
+        (T / name).write_text(text)
+        self.addCleanup((T / name).unlink, missing_ok=True)
+
+    def reset_adb(self) -> None:
+        if system.Adb._sh:
+            system.Adb._sh.close()
+        system.Adb._sh = system.Adb._serial = None
+
+    def test_adb_disconnected(self) -> None:
+        self.reset_adb()
+        adb_devices()
+        self.addCleanup(adb_devices, "127.0.0.1:37011\tdevice")
+        self.addCleanup(self.reset_adb)
+        with mock.patch.object(system.Adb, "_candidates", return_value=iter(())):
+            r = core.call("local", "tap", {"x": 1, "y": 1})
+        self.assertEqual(r.code, 1)
+        self.assertRegex(r.text, r"^Failed: Can't reach the phone over wireless debugging")
+
+    def test_screen_off_and_locked(self) -> None:
+        self.flag("screen", "off")
+        r = core.call("local", "tap", {"x": 1, "y": 1})
+        self.assertIn("Failed: the screen is off", r.text)
+        self.assertNotIn("input tap", calls())
+        self.assertEqual(core.call("local", "key", {"key": "wakeup"}).code, 0)
+        self.flag("screen", "locked")
+        self.assertIn("never enters the PIN", core.call("local", "screenshot").text)
+
+    def test_app_not_installed_or_blocked(self) -> None:
+        self.assertIn("no start screen", core.call("local", "open_app", {"package": "com.example.nothing"}).text)
+        self.assertIn("blocked list", core.call("local", "open_app", {"package": "com.mybank.app"}).text)
+
+    def test_slow_launch_then_one_that_never_shows(self) -> None:
+        self.flag("launch_delay", "1.5")
+        r = core.call("local", "open_app", {"package": "org.telegram.messenger"})
+        self.assertEqual(r.text, "Done: org.telegram.messenger is in front.")
+        self.flag("launch_never")
+        r = core.call("local", "open_app", {"package": "com.android.chrome"})
+        self.assertIn("Sent, not confirmed", r.text)
+
+    def test_typing_into_termux_or_with_no_field(self) -> None:
+        front("com.termux")
+        self.assertIn("use term_run", core.call("local", "type_text", {"text": "ls"}).text)
+        front("com.android.chrome")
+        self.flag("no_keyboard")
+        self.assertIn("No keyboard is up", core.call("local", "type_text", {"text": "hi"}).text)
+
+    def test_input_refused_is_reported(self) -> None:
+        self.flag("input_fails")
+        r = core.call("local", "swipe", {"x1": 1, "y1": 1, "x2": 2, "y2": 2})
+        self.assertEqual(r.code, 1)
+        self.assertIn("failed on the phone", r.text)
+
+    def test_screenshot_comes_back_as_a_small_picture(self) -> None:
+        big = io.BytesIO()
+        __import__("PIL.Image").Image.new("RGB", (1080, 2400), "white").save(big, "PNG")
+        with mock.patch.object(system.Adb, "exec_out", return_value=big.getvalue()):
+            r = core.call("local", "screenshot")
+        self.assertEqual(r.mime, "image/jpeg")
+        self.assertEqual(__import__("PIL.Image").Image.open(io.BytesIO(r.image)).size, (720, 1600))
+        r = core.call("local", "tap", {"x": 5, "y": 5, "screenshot": True})
+        self.assertIsNotNone(r.image)
+        self.assertIn("Screenshot after", r.text)
+
+    def test_screenshot_failed(self) -> None:
+        self.flag("screencap_empty")
+        self.assertIn("Failed: The screenshot came back empty", core.call("local", "screenshot").text)
+
+    def test_adb_shell_reopens_after_dying_and_after_a_stuck_command(self) -> None:
+        system.Adb.shell("true")
+        system.Adb._sh.close()
+        self.assertEqual(core.call("local", "tap", {"x": 2, "y": 2}).code, 0)
+        with self.assertRaises(system.PhoneError):
+            system.Adb.shell("sleep", "5", timeout=0.5)
+        self.assertEqual(core.call("local", "tap", {"x": 3, "y": 3}).code, 0)
+        self.reset_adb()
+        self.flag("shell_dies")
+        self.assertIn("keeps closing", core.call("local", "tap", {"x": 4, "y": 4}).text)
+
+    def test_concurrent_calls_get_their_own_answers(self) -> None:
+        with ThreadPoolExecutor(8) as pool:
+            out = list(pool.map(lambda i: core.call("local", "tap", {"x": i, "y": i}), range(16)))
+        for i, r in enumerate(out):
+            self.assertEqual(r.code, 0)
+            self.assertIn(f"tap at {i},{i}", r.text)
+        self.assertEqual(calls().count("shell input tap"), 16)
+
+    def test_failing_notification_never_blocks_a_call(self) -> None:
+        self.flag("notify_fail")
+        configure("[approvals]\nwait_seconds = 0\n")
+        started = time.monotonic()
+        self.assertEqual(core.call("mcp", "tap", {"x": 1, "y": 1}).code, 4)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_doctor_runs_every_live_path(self) -> None:
+        for f in T.glob("tmux.*"):
+            f.unlink()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli(["doctor"])
+        out = buf.getvalue()
+        for label in ("adb shell", "screenshot", "keys", "tmux terminal", "termux-api", "stays awake"):
+            self.assertRegex(out, rf"PASS  {label}\s+\d+ ms")
+        self.assertEqual(code, 1)  # the bridge daemon isn't running here
+        self.assertNotIn("trycloudflare", out)
+        self.flag("optimized")
+        with redirect_stdout(io.StringIO()) as buf:
+            cli(["doctor"])
+        self.assertIn("FAIL  stays awake", buf.getvalue())
 
 
 class Spool(Base):
@@ -684,6 +868,15 @@ class Connector(Base):
             res = rpc("tools/call", {"name": "overview", "arguments": {}})  # still answers after the stall
             self.assertLess(time.monotonic() - began, 5)
             self.assertIn("Battery: 81%", res["result"]["content"][0]["text"])
+
+    def test_a_dropped_connection_mid_call_leaves_the_bridge_answering(self) -> None:
+        """The tunnel can drop while a request is half sent; the next one must still work."""
+        with socket.create_connection(("127.0.0.1", self.httpd.server_port)) as raw:
+            raw.sendall(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                        b"Content-Length: 500\r\n\r\n{\"jsonrpc\"")
+        tok = self.sign_in()["access_token"]
+        s, _, body = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, tok)
+        self.assertEqual((s, body["result"]), (200, {}))
 
     def test_a_crashing_tool_still_answers(self) -> None:
         fixed = oauth.new_static_token()

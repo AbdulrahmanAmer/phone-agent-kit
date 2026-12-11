@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
@@ -38,7 +40,7 @@ def run(*cmd: str, timeout: float = 20, binary: bool = False, check: bool = True
                 os.killpg(p.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 p.communicate(timeout=2)
-            raise PhoneError(f"`{cmd[0]}` took longer than {timeout:.0f} s") from e
+            raise PhoneError(f"`{cmd[0]}` took longer than {timeout:g} s") from e
     if check and p.returncode:
         err = err if isinstance(err, str) else err.decode(errors="replace")
         raise PhoneError(f"`{' '.join(cmd[:3])}` failed: {err.strip()[:300] or f'exit {p.returncode}'}")
@@ -147,14 +149,77 @@ class Adb:
         with ThreadPoolExecutor(max_workers=256) as pool:
             return [p for p, up in zip(cls.SCAN, pool.map(is_open, cls.SCAN), strict=True) if up]
 
+    _sh: _Shell | None = None
+
     @classmethod
     def shell(cls, *args: str, timeout: float = 20) -> str:
-        """Run a command in the phone's shell. Arguments are quoted for the device shell."""
-        return run("adb", "-s", cls.serial(), "shell", shlex.join(args), timeout=timeout)
+        """Run a command in the phone's shell. Arguments are quoted for the device shell.
+
+        Goes through one long-lived `adb shell`, which saves starting adb for every command;
+        if that shell has died, it is opened again once before giving up.
+        """
+        cmd = shlex.join(args)
+        with cls._lock:
+            for attempt in (1, 2):
+                if cls._sh is None or not cls._sh.alive():
+                    cls._sh = _Shell(cls.serial())
+                try:
+                    return cls._sh.run(cmd, timeout)
+                except _ShellGone:
+                    cls._sh = None
+                    if attempt == 2:
+                        raise PhoneError("The phone's adb shell keeps closing. Check wireless debugging.") from None
+        raise AssertionError("unreachable")
 
     @classmethod
     def exec_out(cls, *args: str, timeout: float = 30) -> bytes:
         return run("adb", "-s", cls.serial(), "exec-out", shlex.join(args), timeout=timeout, binary=True)
+
+
+class _ShellGone(PhoneError):
+    """The persistent adb shell closed; the caller opens a new one."""
+
+
+class _Shell:
+    """One `adb shell` kept open. Each command ends with a marker line that carries its exit code."""
+
+    def __init__(self, serial: str) -> None:
+        if not has("adb"):
+            raise PhoneError("`adb` isn't installed. Run: phone-bridge check")
+        self.mark = f"__pk_{os.urandom(6).hex()}__"
+        self.p = subprocess.Popen(["adb", "-s", serial, "shell", "-T"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def alive(self) -> bool:
+        return self.p.poll() is None
+
+    def close(self) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.p.pid, signal.SIGKILL)
+        self.p.wait()
+
+    def run(self, cmd: str, timeout: float) -> str:
+        assert self.p.stdin and self.p.stdout
+        try:
+            self.p.stdin.write(f"{cmd} </dev/null 2>&1; echo {self.mark}$?\n".encode())
+            self.p.stdin.flush()
+        except OSError:
+            self.close()
+            raise _ShellGone from None
+        fd, buf, end = self.p.stdout.fileno(), b"", time.monotonic() + timeout
+        tail = re.compile(re.escape(self.mark.encode()) + rb"(\d+)\r?\n")  # the random mark can't be in output
+        while not (m := tail.search(buf)):
+            if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                self.close()  # a stuck command: drop the shell so the next call starts clean
+                raise PhoneError(f"`{cmd.split()[0]}` on the phone took longer than {timeout:g} s")
+            if not (chunk := os.read(fd, 65536)):
+                self.close()
+                raise _ShellGone
+            buf += chunk
+        out = buf[:m.start()].decode(errors="replace")
+        if code := int(m[1]):
+            raise PhoneError(f"`{cmd[:60]}` failed on the phone: {out.strip()[-300:] or f'exit {code}'}")
+        return out
 
 
 def _ports(text: str) -> list[int]:
@@ -169,6 +234,37 @@ def foreground_app() -> str | None:
         return None
     m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([\w.]+)/", out) or re.search(r"mFocusedApp=.*? ([\w.]+)/", out)
     return m[1] if m else None
+
+
+_STATE = ("dumpsys window displays | grep -E 'mCurrentFocus=|mFocusedApp='; dumpsys power | grep -m1 mWakefulness=; "
+          "dumpsys window policy | grep -E 'Lockscreen=|KeyguardShowing=| showing='; true")
+
+
+def screen_info() -> tuple[str | None, str | None]:
+    """(app in front, screen state) in one adb round trip. State: on, off or locked; None without adb."""
+    try:
+        out = Adb.shell("sh", "-c", _STATE, timeout=10)
+    except PhoneError:
+        return None, None
+    m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([\w.]+)/", out) or re.search(r"mFocusedApp=.*? ([\w.]+)/", out)
+    if re.search(r"mWakefulness=(Asleep|Dozing)", out):
+        state = "off"
+    elif re.search(r"(Lockscreen|KeyguardShowing| showing)=true", out):
+        state = "locked"
+    else:
+        state = "on"
+    return (m[1] if m else None), state
+
+
+def typing_state() -> tuple[str | None, bool | None]:
+    """(app in front, whether the on-screen keyboard is up) in one round trip: cheap signs of where typing went."""
+    try:
+        out = Adb.shell("sh", "-c", "dumpsys window displays | grep -m1 mCurrentFocus=; "
+                        "dumpsys input_method | grep -m1 mInputShown=; true", timeout=10)
+    except PhoneError:
+        return None, None
+    m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([\w.]+)/", out)
+    return (m[1] if m else None), ("mInputShown=true" in out if "mInputShown=" in out else None)
 
 
 # ---------- Android intents and packages through Termux's own am/pm ----------

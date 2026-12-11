@@ -11,6 +11,8 @@ from .config import ASK_OFF, Channel, level, settings
 from .system import PhoneError
 
 MCP_MAX_WAIT = 10  # seconds a connector call may wait for the owner's Allow
+_SCREEN_HINT = {"off": "the screen is off. Wake it with the key tool (wakeup), then try again.",
+                "locked": "the phone is locked. The owner has to unlock it; Claude never enters the PIN."}
 
 
 def visible(via: Channel) -> list[Action]:
@@ -36,12 +38,16 @@ def call(via: Channel, name: str, args: dict[str, Any] | None = None, *, approve
     if lvl == "deny":
         return done("refused", Result(f"{act.title} is turned off for this channel. The owner can change "
                                       f"[{via}] {act.kind} in ~/.phone-kit/bridge/config.toml.", code=1))
-    if via == "mcp" and act.kind in ("job", "claude") and not settings()["sandbox"]["isolated"]:
-        return done("refused", Result("Jobs and Claude Code from the connector need the isolated sandbox "
+    if via == "mcp" and act.kind == "job" and not settings()["sandbox"]["isolated"]:
+        return done("refused", Result("Jobs and terminals from the connector need the isolated sandbox "
                                       "([sandbox] isolated = true).", code=1))
-    if act.guard and blocked(front := system.foreground_app()):
-        return done("refused", Result(f"{front} is in front, and it's on the blocked list (banking, wallet, "
-                                      "passwords). Nothing was read or pressed.", code=1))
+    if act.guard or act.screen:
+        front, state = system.screen_info()  # one adb round trip for both checks
+        if act.guard and blocked(front):
+            return done("refused", Result(f"{front} is in front, and it's on the blocked list (banking, wallet, "
+                                          "passwords). Nothing was read or pressed.", code=1))
+        if act.screen and state in _SCREEN_HINT and not (act.name == "key" and args.get("key") == "wakeup"):
+            return done("error", Result(f"Failed: {_SCREEN_HINT[state]} Nothing was done.", code=1))
     if lvl == "ask" and not act.readonly and not approved:
         req = approvals.ask(via, act.name, args, act.summary(args))
         wait = settings()["approvals"]["wait_seconds"]
@@ -62,7 +68,7 @@ def call(via: Channel, name: str, args: dict[str, Any] | None = None, *, approve
     except PermissionError as e:
         return done("refused", Result(str(e), code=1))
     except (PhoneError, ValueError, OSError) as e:
-        return done("error", Result(str(e), code=1))
+        return done("error", Result(f"Failed: {e}", code=1))
     res = res if isinstance(res, Result) else Result(res)
     if not act.readonly and settings()[via][act.kind] == "ask" and ASK_OFF.exists():
         _show_activity(act.summary(args))

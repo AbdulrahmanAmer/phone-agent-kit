@@ -2,7 +2,7 @@
 # Levels: allow (just do it), ask (OK on the phone first), deny (hidden and refused).
 # Kinds: read = reports and logs, screen = screenshots and reading the screen,
 #        control = taps, typing, apps, Do Not Disturb, brightness,
-#        job = background commands in the sandbox, claude = the optional Claude Code session.
+#        job = background commands and terminals in the sandbox.
 
 [server]
 port = 8765            # on 127.0.0.1 only; the tunnel is the way in from outside
@@ -18,7 +18,6 @@ read = "allow"
 screen = "allow"
 control = "allow"
 job = "allow"
-claude = "deny"
 
 # Claude through the custom connector.
 [mcp]
@@ -26,7 +25,6 @@ read = "allow"
 screen = "ask"
 control = "ask"
 job = "ask"
-claude = "deny"        # "ask" turns on the optional Claude Code session (see docs/CONNECTOR.md)
 
 [privacy]
 # Screenshots, reading the screen, taps and typing are refused while one of these apps is
