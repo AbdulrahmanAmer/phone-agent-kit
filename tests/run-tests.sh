@@ -123,6 +123,11 @@ check "PATH line added once" test "$(grep -c 'local/bin' "$ROOTFS/root/.bashrc")
 check "commands installed" test -x "$PREFIX/bin/phone-rc" -a -x "$PREFIX/bin/phone-device-check" -a -x "$PREFIX/bin/phone-wake"
 check "kit copied for the commands" test -f "$PREFIX/share/phone-agent-kit/lib/common.sh" -a -x "$PREFIX/share/phone-agent-kit/wake/listen.py"
 check "wake lock taken and released" test "$(grep -c 'termux-wake' "$CALLS")" -eq 2
+check "bridge tools installed with Termux packages" grep -q 'pkg install -y proot-distro termux-api android-tools' "$CALLS"
+check "phone-bridge command and modules installed" test -x "$PREFIX/bin/phone-bridge" -a -f "$PREFIX/share/phone-agent-kit/bridge/phonekit/core.py"
+check "phone client and spool in Ubuntu" test -x "$ROOTFS/usr/local/bin/phone" -a -d "$ROOTFS/root/.phone-bridge/req" -a -d "$ROOTFS/root/.phone-bridge/res"
+check "bridge settings private" test "$(stat -c %a "$HOME/.phone-kit/bridge/config.toml")" = 600
+check "installed phone-bridge runs" bash -c "phone-bridge policy | grep -q '^screen   allow  ask'"
 bash "$KIT/setup.sh" --yes --no-login --no-wake > "$T/setup2.log" 2>&1 && ok "second run succeeds" || bad "second run succeeds"
 check "re-run is idempotent (no reinstall, no new commit, PATH once)" bash -c "
   test \$(grep -c 'proot-distro install' '$CALLS') -eq 1 &&
@@ -136,11 +141,17 @@ PHONE_RC_NAME="My Phone" phone-rc start > /dev/null 2>&1
 check "custom name is quoted" grep -q 'claude remote-control --name My Phone' "$CALLS"
 check "bad spawn mode refused" bash -c "! PHONE_RC_SPAWN=evil phone-rc start 2>/dev/null"
 check "unknown command refused" bash -c "! phone-rc nope 2>/dev/null"
+check "Claude runs in the isolated sandbox" grep -q 'proot-distro login ubuntu --isolated -- /bin/bash -c .*remote-control' "$CALLS"
+: > "$CALLS"; PHONE_ISOLATED=0 phone-rc version > /dev/null 2>&1
+check "PHONE_ISOLATED=0 turns isolation off" bash -c "grep -q 'proot-distro login ubuntu -- ' '$CALLS' && ! grep -q isolated '$CALLS'"
 
 echo "device-check.sh with Ubuntu present"
 bash "$KIT/device-check.sh" --json --out "$T/r" > "$T/dc3.json"
 check "reads Claude version through proot" test "$(jq_py "$T/dc3.json" "d['claude_code']['version'], d['claude_code']['meets_minimum']")" == "('2.1.340', True)"
 check "copies report into sandbox" test -s "$ROOTFS/root/phone/device-report.json"
+rm -f "$ROOTFS/root/phone/device-report.json"; ln -s "$T/planted" "$ROOTFS/root/phone/device-report.json"
+bash "$KIT/device-check.sh" --json --out "$T/r" > /dev/null
+check "a planted link is replaced, never written through" test ! -e "$T/planted" -a -f "$ROOTFS/root/phone/device-report.json" -a ! -L "$ROOTFS/root/phone/device-report.json"
 
 echo "proot-distro layouts"
 check "finds proot-distro 5 rootfs" bash -c ". '$KIT/lib/common.sh'; test \"\$(pk_rootfs)\" = '$ROOTFS'"
@@ -184,6 +195,14 @@ bash "$KIT/uninstall.sh" --yes > "$T/un.log" 2>&1 && ok "uninstall succeeds" || 
 check "sandbox backed up first" test "$(find "$HOME" -maxdepth 1 -name 'phone-sandbox-*.tar.gz' | wc -l)" -eq 1
 check "Ubuntu, commands and state removed" test ! -e "$ROOTFS" -a ! -e "$PREFIX/bin/phone-rc" -a ! -e "$PREFIX/bin/phone-wake" -a ! -e "$HOME/.phone-kit"
 check "kit copy and boot script removed" test ! -e "$PREFIX/share/phone-agent-kit" -a ! -e "$HOME/.termux/boot/phone-wake"
+check "bridge switched off and removed" bash -c "grep -q 'Kill switch done' '$T/un.log' && test ! -e '$PREFIX/bin/phone-bridge'"
+
+echo "phone bridge (Python, its own fakes)"
+if python3 -m unittest discover -s "$KIT/tests" -p 'test_*.py' > "$T/bridge.log" 2>&1; then
+  ok "bridge tests: $(grep -Eo '^Ran [0-9]+ tests' "$T/bridge.log")"
+else
+  bad "bridge tests"; tail -30 "$T/bridge.log"
+fi
 
 echo "preflight"
 check "refuses to run outside Termux" bash -c "! PREFIX=/usr bash '$KIT/setup.sh' --dry-run >/dev/null 2>&1"

@@ -1,0 +1,113 @@
+# The phone bridge (phase 1)
+
+The bridge is what lets Claude see and control the phone itself, not just run commands in
+Ubuntu. It runs in Termux, outside Ubuntu, so Claude can ask it for things but can't change
+its rules, its log or its OK step.
+
+```
+Claude Code in Ubuntu ──`phone status`──┐
+                                         ├─► phone-bridge (Termux) ─► adb to this phone, Termux:API, am
+Claude through the connector ──MCP──────┘        │  rules, OK step, log
+                                                  └─► notification on the phone
+```
+
+## One-time setup
+
+1. Run `setup.sh` (it adds `python`, `termux-api` and `android-tools`, and the `phone`
+   command inside Ubuntu). Install the **Termux:API** app too.
+2. Turn on **Wireless debugging**: Settings → Developer options → Wireless debugging.
+   Android needs Wi-Fi for this, and many phones turn it off after a restart.
+3. Pair adb with the phone itself, once. Tap **Pair device with pairing code**, keep that
+   screen open in split screen with Termux, and run (port and code from that screen):
+
+   ```bash
+   phone-bridge adb-pair 37123 482916
+   ```
+
+   After that the bridge finds the connect port by itself. If it can't, run
+   `adb connect 127.0.0.1:<port shown on the Wireless debugging screen>`.
+4. `phone-bridge check` lists anything missing, and whether adb reaches the phone.
+5. `phone-bridge start`. Claude Code (`phone-rc start`) can now run `phone help`.
+
+## What Claude can do
+
+| Kind | Actions | Claude Code (`phone`) | Connector |
+|---|---|---|---|
+| read | `overview`, `status`, `apps`, `job-status`, `job-wait`, `job-list`, `actions-log`, `notify-me` | allow | allow |
+| screen | `screenshot`, `screen-text` | allow | ask |
+| control | `tap`, `tap-text`, `swipe`, `type-text`, `key`, `open-app`, `open-chat`, `dnd`, `brightness` | allow | ask |
+| job | `job-start`, `job-stop` | allow | ask |
+| claude | `claude-start`, `claude-send`, `claude-keys`, `claude-read`, `claude-stop` | deny | deny |
+
+Claude Code is set to **allow** because it already asks you in Claude Duet before every
+command it runs. Change any level in `~/.phone-kit/bridge/config.toml` (allow, ask, deny),
+then `phone-bridge stop && phone-bridge start`. `phone-bridge policy` shows what is set.
+
+- **ask** means the phone shows a notification, "Claude asks: …", with **Allow** and
+  **Deny**. Nothing happens until you press Allow. If you take longer than 45 seconds, Claude
+  is told it's waiting and can check again later with `approval_check`. Requests expire
+  after 5 minutes and run at most once.
+- **Blocked apps.** While a banking, wallet, payment, crypto, authenticator or password app
+  is in front, screenshots, reading the screen, taps and typing are refused, and
+  `open-app` refuses to open one. The list is in `config.toml` under `[privacy]`.
+- `open-chat` opens a WhatsApp chat, optionally with a draft in the box. It never presses
+  send; you do.
+
+## The five Gate 1 tasks
+
+Ask from a Claude Duet call, through Remote Control (`phone-rc start`) or the connector:
+
+| Task | Action |
+|---|---|
+| Battery and storage report | `phone status` |
+| Turn on Do Not Disturb | `phone dnd on` (or `priority`, `alarms`, `off`) |
+| Open WhatsApp to a chat without sending | `phone open-chat +201001234567 --draft "On my way"` |
+| Screenshot and describe the screen | `phone screenshot`, then Claude reads `/root/phone/screens/…` (or `phone screen-text`) |
+| List installed apps | `phone apps` |
+
+Gate 1 passes when at least 4 of 5 work with no PC, every change was asked first, and every
+change is in the change log (`git log -- .phone` in `/root/phone`).
+
+## Job-done updates ("wake up and tell me")
+
+- `phone job-start "make build" --name build` runs a command in the sandbox in the
+  background. It keeps running after the call or the session ends.
+- When it ends, the phone shows "Phone job finished: build" (only the name and exit code,
+  never output), and tapping it opens Claude Duet.
+- A summary lands in `/root/phone/.phone/jobs/<id>.md` and `.phone/last-job.md`, so the next
+  Claude session starts with the result. `phone overview` lists jobs that finished since
+  Claude last looked, once.
+- To have Claude report back in the same conversation, Claude runs `phone job-wait ID` as a
+  background task; when it returns, Claude replies with the result in that thread.
+- The kit can't post into your Claude Duet chat by itself: there is no way for it to write
+  there. The notification, the summary file and Claude's own reply are how you hear back.
+
+## Change log and personal data
+
+- Every call, from either channel, goes into `~/.phone-kit/bridge/actions.jsonl` in Termux,
+  where Claude can't edit it. Message text and phone numbers are masked as
+  `<number ending 67>` or `<9 characters>`. `phone-bridge log` shows it.
+- A copy goes to `/root/phone/.phone/actions.txt`, and the bridge commits the `.phone`
+  folder to the sandbox's git history about once a minute, as "Phone bridge".
+- **Isolation.** Claude Code and jobs run in Ubuntu with `proot-distro login --isolated`.
+  By default proot-distro shows Ubuntu your Termux home, Termux's programs and the phone's
+  shared storage (photos, downloads). Isolated, Ubuntu sees none of those, so Claude can't
+  read your files or press the bridge's Allow for you. Set `PHONE_ISOLATED=0` only to debug.
+- The bridge writes into Ubuntu without following links, so a link planted in the sandbox
+  can't redirect a write into Termux.
+- Screenshots stay in `/root/phone/screens/` for 24 hours and are never committed.
+
+## Every phone-bridge command
+
+```
+phone-bridge start [--mcp] [--tunnel quick|named|none]   start (with the connector)
+phone-bridge stop                stop the bridge and the tunnel
+phone-bridge kill                kill switch: tunnel, bridge and Claude Code session off,
+                                 every connected app signed out, waiting requests denied
+phone-bridge status | check | policy | log [N] | pending
+phone-bridge approve ID | deny ID        what the notification buttons run
+phone-bridge pair                new pairing code for the connector
+phone-bridge token new | off     fixed token for apps that send a header
+phone-bridge call ACTION ...     run an action yourself
+phone-bridge adb-pair PORT CODE  pair adb with this phone once
+```

@@ -7,3 +7,5 @@ models/
 build/
 .gradle/
 *.log
+# Screenshots are kept a day and never committed
+screens/

@@ -1,0 +1,44 @@
+# phone-bridge settings. Edit, then: phone-bridge stop && phone-bridge start [--mcp]
+# Levels: allow (just do it), ask (OK on the phone first), deny (hidden and refused).
+# Kinds: read = reports and logs, screen = screenshots and reading the screen,
+#        control = taps, typing, apps, Do Not Disturb, brightness,
+#        job = background commands in the sandbox, claude = the optional Claude Code session.
+
+[server]
+port = 8765            # on 127.0.0.1 only; the tunnel is the way in from outside
+mcp = false            # true: `phone-bridge start` also serves the custom connector
+tunnel = "quick"       # quick (no account, new address each start), named, or none
+tunnel_name = ""       # named tunnel: its name in your Cloudflare account
+public_url = ""        # named tunnel: its https address, e.g. https://phone.example.com
+
+# Claude Code in Ubuntu, through the `phone` command. Claude Code already asks you in
+# Claude Duet before each command it runs, so these are allow by default.
+[local]
+read = "allow"
+screen = "allow"
+control = "allow"
+job = "allow"
+claude = "deny"
+
+# Claude through the custom connector.
+[mcp]
+read = "allow"
+screen = "ask"
+control = "ask"
+job = "ask"
+claude = "deny"        # "ask" turns on the optional Claude Code session (see docs/CONNECTOR.md)
+
+[privacy]
+# Screenshots, reading the screen, taps and typing are refused while one of these apps is
+# in front, and open_app refuses them. Patterns match the app's package name.
+blocked_apps = ["*bank*", "*wallet*", "*pay*", "*money*", "*crypto*", "*authenticator*",
+                "*password*", "*vault*", "com.x8bit.bitwarden", "com.onepassword.*",
+                "com.lastpass.*", "com.google.android.apps.walletnfcrel"]
+screenshot_keep_hours = 24
+
+[approvals]
+wait_seconds = 45      # how long a call waits for your Allow before it says "waiting"
+expire_seconds = 300   # an unanswered request expires after this
+
+[sandbox]
+isolated = true        # Ubuntu can't see Termux's or Android's files. Keep it on.

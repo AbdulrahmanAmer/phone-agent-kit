@@ -1,0 +1,292 @@
+"""phone-bridge: run and control the bridge from Termux.
+
+  start [--mcp] [--tunnel quick|named|none]   start the bridge (and the connector)
+  stop                                        stop it
+  kill                                        kill switch: stop everything, sign every client out
+  status | check | pair | approve ID | deny ID | pending | token new|off | log [N] | policy
+  call ACTION [values]                        run an action yourself, as the owner
+  adb-pair PORT CODE                          pair adb with this phone once (wireless debugging)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+
+from . import approvals, audit, claude_session, core, jobs, oauth, sandboxfs, spool, system, tunnel
+from .config import BRIDGE, CONFIG_FILE, KINDS, SANDBOX, private_dir, settings
+from .server import base_url, make_server
+
+PID, LOG = BRIDGE / "serve.pid", BRIDGE / "serve.log"
+
+
+def _pid() -> int | None:
+    try:
+        pid = int(PID.read_text())
+        os.kill(pid, 0)
+        return pid
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return None
+
+
+# ---------- the daemon ----------
+def _purge_screens(keep_seconds: float) -> None:
+    with suppress(OSError), sandboxfs.open_dir(f"{SANDBOX}/screens", create=False) as fd:
+        for name in os.listdir(fd):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if time.time() - st.st_mtime > keep_seconds:
+                os.unlink(name, dir_fd=fd)
+
+
+def housekeeping(stop: threading.Event) -> None:
+    """Every minute: commit the change log if it moved. Every ten: drop old screenshots and requests."""
+    keep, last, tick = settings()["privacy"]["screenshot_keep_hours"] * 3600, 0.0, 0
+    while not stop.wait(60):
+        with suppress(OSError):
+            phone = sandboxfs.host_path(f"{SANDBOX}/.phone")
+            changed = max((p.stat().st_mtime for p in phone.rglob("*") if p.is_file()), default=0.0)
+            if changed > last and audit.commit():
+                last = changed
+        tick += 1
+        if tick % 10 == 0:
+            approvals.prune()
+            _purge_screens(keep)
+
+
+def serve(mcp_on: bool) -> int:
+    private_dir(BRIDGE)
+    PID.write_text(str(os.getpid()))
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if system.has("termux-wake-lock"):
+        system.run("termux-wake-lock", check=False)
+    threads = [threading.Thread(target=spool.serve, args=(stop,), daemon=True),
+               threading.Thread(target=housekeeping, args=(stop,), daemon=True)]
+    httpd = None
+    if mcp_on:
+        httpd = make_server()
+        threads.append(threading.Thread(target=httpd.serve_forever, daemon=True))
+    for t in threads:
+        t.start()
+    print(f"bridge up: local{' + connector on 127.0.0.1:' + str(httpd.server_port) if httpd else ''}", flush=True)
+    stop.wait()
+    if httpd:
+        httpd.shutdown()
+    if system.has("termux-wake-unlock"):
+        system.run("termux-wake-unlock", check=False)
+    PID.unlink(missing_ok=True)
+    return 0
+
+
+# ---------- commands ----------
+def cmd_start(a: argparse.Namespace) -> int:
+    mcp_on = a.mcp or settings()["server"]["mcp"]
+    if _pid():
+        print("The bridge is already running. Use `phone-bridge stop` first to change how it runs.")
+        return 1
+    with LOG.open("ab") as log:
+        subprocess.Popen([sys.executable, "-m", "phonekit", "serve", *(["--mcp"] if mcp_on else [])],
+                         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+                         env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent)})
+    for _ in range(20):
+        if _pid():
+            break
+        time.sleep(0.25)
+    else:
+        print(f"The bridge didn't start. See {LOG}")
+        return 1
+    print("Bridge running. In Ubuntu, Claude Code can use: phone help")
+    if not mcp_on:
+        return 0
+    mode = a.tunnel or settings()["server"]["tunnel"]
+    if mode != "none":
+        try:
+            base = tunnel.start(mode)
+        except system.PhoneError as e:
+            print(e)
+            return 1
+        print(f"\nConnector address:  {base}/mcp")
+        if mode == "quick":
+            print("(A quick tunnel gets a new address each start; update the connector, or use a named tunnel.)")
+    print(f"Pairing code:       {oauth.new_pairing_code()}   (one use, 10 minutes; new one: phone-bridge pair)")
+    print("Kill switch:        phone-bridge kill")
+    return 0
+
+
+def cmd_stop(_: argparse.Namespace) -> int:
+    tunnel.stop()
+    if pid := _pid():
+        os.kill(pid, signal.SIGTERM)
+        print("Stopped the bridge.")
+    else:
+        print("The bridge wasn't running.")
+    return 0
+
+
+def cmd_kill(_: argparse.Namespace) -> int:
+    """Kill switch: cut the tunnel, stop the bridge and the Claude Code session, sign everyone out."""
+    tunnel.stop()
+    if pid := _pid():
+        os.kill(pid, signal.SIGTERM)
+    with suppress(system.PhoneError):
+        claude_session.stop()
+    oauth.revoke_all()
+    for r in approvals.pending():
+        approvals.decide(r.id, allow=False)
+    audit.record("owner", "kill", {}, "ok")
+    system.notify("pk-kill", "Phone bridge switched off", "Tunnel closed, clients signed out.", vibrate=False)
+    print("Kill switch done: tunnel closed, bridge and Claude Code session stopped, every client signed out.\n"
+          "Running jobs were left alone; stop one with: phone-bridge call job_stop ID")
+    return 0
+
+
+def cmd_status(_: argparse.Namespace) -> int:
+    cfg, auth = settings(), oauth.summary()
+    print(f"Bridge:          {'running' if _pid() else 'stopped'}")
+    print(f"Tunnel:          {'up, ' + base_url() + '/mcp' if tunnel.running() else 'down'}")
+    print(f"Signed-in apps:  {auth['signed_in']}  (fixed token {'on' if auth['fixed_token'] else 'off'})")
+    print(f"Claude Code session: {'running' if claude_session.running() else 'not running'}")
+    print(f"Waiting for your OK: {len(approvals.pending())}")
+    running = [j for j in jobs.all_jobs() if j.state == "running"]
+    print(f"Running jobs:    {len(running)}")
+    if not cfg["sandbox"]["isolated"]:
+        print("Warning: [sandbox] isolated is off, so Claude in Ubuntu can reach Termux's files, including\n"
+              "this bridge's OK step. Turn it back on unless you are debugging.")
+    return 0
+
+
+def cmd_check(_: argparse.Namespace) -> int:
+    needs = {"termux-battery-status": "termux-api  (and the Termux:API app)", "adb": "android-tools",
+             "proot-distro": "proot-distro", "cloudflared": "cloudflared  (only for the connector)",
+             "tmux": "tmux  (only for the optional Claude Code session)"}
+    missing = [pkg for tool, pkg in needs.items() if not system.has(tool)]
+    for pkg in missing:
+        print(f"missing: pkg install {pkg}")
+    adb = "ok"
+    try:
+        system.Adb.serial()
+    except system.PhoneError as e:
+        adb = str(e)
+    print(f"adb to this phone: {adb}")
+    print("Everything else is in place." if not missing else "")
+    return 0
+
+
+def cmd_pair(_: argparse.Namespace) -> int:
+    print(f"Pairing code: {oauth.new_pairing_code()}  (one use, 10 minutes, 5 tries)")
+    return 0
+
+
+def cmd_decide(a: argparse.Namespace) -> int:
+    req = approvals.decide(a.id, allow=a.cmd == "approve")
+    if req is None:
+        print(f"No request {a.id}.")
+        return 1
+    audit.record("owner", a.cmd, {"request": a.id, "action": req.action}, req.state)
+    print(f"{req.id} {req.summary}: {req.state}")
+    return 0
+
+
+def cmd_pending(_: argparse.Namespace) -> int:
+    for r in approvals.pending():
+        print(f"{r.id}  {r.via:5} {r.summary}")
+    return 0
+
+
+def cmd_token(a: argparse.Namespace) -> int:
+    if a.what == "off":
+        oauth.STATIC.unlink(missing_ok=True)
+        print("Fixed token removed.")
+    else:
+        print(f"Fixed token (shown once; send it as `Authorization: Bearer ...`):\n{oauth.new_static_token()}")
+    return 0
+
+
+def cmd_log(a: argparse.Namespace) -> int:
+    for e in audit.tail(a.n):
+        print(f"{e['t']} {e['via']:5} {e['action']} {e['args']} -> {e['outcome']}")
+    return 0
+
+
+def cmd_policy(_: argparse.Namespace) -> int:
+    cfg = settings()
+    print(f"{'kind':8} {'local':6} connector   (edit {CONFIG_FILE})")
+    for k in KINDS:
+        print(f"{k:8} {cfg['local'][k]:6} {cfg['mcp'][k]}")
+    print("Blocked apps:", ", ".join(cfg["privacy"]["blocked_apps"]))
+    return 0
+
+
+def cmd_call(a: argparse.Namespace) -> int:
+    act = core.REGISTRY.get(a.action.replace("-", "_"))
+    if act is None:
+        print(spool.help_text())
+        return 1
+    res = core.call("local", act.name, act.from_argv(a.values))
+    print(res.text)
+    return res.code
+
+
+def cmd_adb_pair(a: argparse.Namespace) -> int:
+    print(system.run("adb", "pair", f"127.0.0.1:{a.port}", a.code, timeout=30, check=False))
+    try:
+        print(f"Connected: {system.Adb.serial()}")
+    except system.PhoneError as e:
+        print(e)
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="phone-bridge", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--mcp", action="store_true", help="also serve the custom connector")
+    s.add_argument("--tunnel", choices=("quick", "named", "none"))
+    s.set_defaults(fn=cmd_start)
+    for name, fn in (("stop", cmd_stop), ("kill", cmd_kill), ("status", cmd_status), ("check", cmd_check),
+                     ("pair", cmd_pair), ("pending", cmd_pending), ("policy", cmd_policy)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    for name in ("approve", "deny"):
+        d = sub.add_parser(name)
+        d.add_argument("id")
+        d.set_defaults(fn=cmd_decide)
+    t = sub.add_parser("token")
+    t.add_argument("what", choices=("new", "off"))
+    t.set_defaults(fn=cmd_token)
+    lg = sub.add_parser("log")
+    lg.add_argument("n", nargs="?", type=int, default=20)
+    lg.set_defaults(fn=cmd_log)
+    c = sub.add_parser("call")
+    c.add_argument("action")
+    c.add_argument("values", nargs=argparse.REMAINDER)
+    c.set_defaults(fn=cmd_call)
+    ap = sub.add_parser("adb-pair", help="pair adb once: Wireless debugging > Pair device with pairing code")
+    ap.add_argument("port")
+    ap.add_argument("code")
+    ap.set_defaults(fn=cmd_adb_pair)
+    sv = sub.add_parser("serve")  # internal: the daemon
+    sv.add_argument("--mcp", action="store_true")
+    sv.set_defaults(fn=lambda a: serve(a.mcp))
+    jr = sub.add_parser("job-run")  # internal: one detached job
+    jr.add_argument("id")
+    jr.set_defaults(fn=lambda a: jobs.run(a.id))
+    a = p.parse_args(argv)
+    try:
+        return a.fn(a)
+    except (system.PhoneError, ValueError) as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

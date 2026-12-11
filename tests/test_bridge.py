@@ -1,0 +1,568 @@
+"""Off-phone tests for the phone bridge. Run: python3 -m unittest discover -s tests
+
+Fakes Termux:API, adb (the phone's own wireless debugging), am/pm, proot-distro, tmux and
+cloudflared on PATH, plus a fake Ubuntu rootfs, so it checks the bridge's logic and its
+guards, not real phone behaviour.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+KIT = Path(__file__).resolve().parent.parent
+T = Path(tempfile.mkdtemp(prefix="pk-bridge-"))
+PREFIX, STATE, BIN, SYS = T / "usr", T / "state", T / "bin", T / "sys"
+ROOTFS = PREFIX / "var/lib/proot-distro/containers/ubuntu/rootfs"
+LOG = T / "calls.log"
+os.environ.update(PREFIX=str(PREFIX), PK_STATE_DIR=str(STATE), PK_SYSROOT=str(SYS), CALLS=str(LOG),
+                  FAKE_ROOTFS=str(ROOTFS), FAKE_T=str(T), PATH=f"{BIN}:{os.environ['PATH']}")
+sys.path.insert(0, str(KIT / "bridge"))
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9aw"
+                       "AAAABJRU5ErkJggg==")
+UI = """<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">
+<node text="" content-desc="" clickable="false" bounds="[0,0][1080,2400]">
+<node text="Send" clickable="true" bounds="[900,2200][1060,2300]" resource-id="com.x:id/send"/>
+<node text="" content-desc="Back" clickable="true" bounds="[0,100][100,200]"/>
+<node text="Hello there" clickable="false" bounds="[100,500][980,600]"/></node></hierarchy>"""
+
+FAKES = {
+    "adb": f"""#!{sys.executable}
+import os, sys
+a = sys.argv[1:]
+open(os.environ["CALLS"], "a").write("adb " + " ".join(a) + "\\n")
+if a[:1] == ["devices"]:
+    print("List of devices attached\\n127.0.0.1:37011\\tdevice"); sys.exit()
+if a[:1] == ["-s"]:
+    a = a[2:]
+cmd = " ".join(a[1:])
+if a[:1] == ["exec-out"] and "screencap" in cmd:
+    sys.stdout.buffer.write({PNG!r})
+elif a[:1] == ["exec-out"] and "uiautomator" in cmd:
+    sys.stdout.write({UI!r} + "UI hierchary dumped to: /dev/tty")
+elif "dumpsys window" in cmd:
+    front = open(os.environ["FAKE_T"] + "/front").read().strip()
+    print("  mCurrentFocus=Window{{4f2a u0 " + front + "/" + front + ".Main}}")
+""",
+    "termux-battery-status": '#!/bin/sh\necho \'{"percentage": 81, "status": "DISCHARGING", '
+                             '"temperature": 33.4, "plugged": "UNPLUGGED"}\'',
+    "termux-notification": '#!/bin/sh\necho "notify $*" >> "$CALLS"',
+    "termux-notification-remove": '#!/bin/sh\necho "notify-remove $*" >> "$CALLS"',
+    "am": '#!/bin/sh\necho "am $*" >> "$CALLS"\necho "Starting: Intent"',
+    "pm": '#!/bin/sh\nprintf "package:com.android.chrome\\npackage:com.whatsapp\\npackage:com.mybank.app\\n'
+          'package:com.anthropic.duet.test\\n"',
+    # Runs the command in the fake rootfs, with /root mapped to it, like the shell tests.
+    "proot-distro": """#!/bin/bash
+echo "proot-distro $*" >> "$CALLS"
+s="${@: -1}"; s="${s//\\/root/$FAKE_ROOTFS/root}"
+HOME="$FAKE_ROOTFS/root" exec bash -c "$s"
+""",
+    "tmux": """#!/bin/bash
+echo "tmux $*" >> "$CALLS"
+up="$FAKE_T/tmux.up"
+case "$1" in
+  has-session) [[ -e "$up" ]] ;;
+  new-session) touch "$up" ;;
+  kill-session) rm -f "$up" ;;
+  capture-pane) printf 'Claude Code\\n> ready\\n' ;;
+esac
+""",
+    "cloudflared": """#!/bin/bash
+echo "cloudflared $*" >> "$CALLS"
+echo "INF |  https://quiet-fox-bright.trycloudflare.com  |" >&2
+exec sleep 300
+""",
+}
+
+
+def setUpModule() -> None:
+    BIN.mkdir(parents=True)
+    for name, body in FAKES.items():
+        (BIN / name).write_text(textwrap.dedent(body))
+        (BIN / name).chmod(0o755)
+    (ROOTFS / "usr").mkdir(parents=True)
+    (ROOTFS / "root/phone").mkdir(parents=True)
+    (SYS / "proc").mkdir(parents=True)
+    (SYS / "proc/meminfo").write_text("MemTotal: 11534336 kB\nMemAvailable: 5767168 kB\n")
+    for i, (temp, kind) in enumerate([("41000", "cpu-big"), ("47800", "battery")]):
+        z = SYS / f"sys/class/thermal/thermal_zone{i}"
+        z.mkdir(parents=True)
+        (z / "temp").write_text(temp)
+        (z / "type").write_text(kind)
+    front("com.android.chrome")
+
+
+def tearDownModule() -> None:
+    subprocess.run(["pkill", "-f", "trycloudflare|sleep 300"], check=False, capture_output=True)
+    shutil.rmtree(T, ignore_errors=True)
+
+
+def front(pkg: str) -> None:
+    (T / "front").write_text(pkg)
+
+
+def calls() -> str:
+    return LOG.read_text() if LOG.exists() else ""
+
+
+from phonekit import approvals, audit, config, core, jobs, oauth, server, spool, tunnel  # noqa: E402
+from phonekit.__main__ import main as cli  # noqa: E402
+
+
+def configure(toml: str = "") -> None:
+    config.private_dir(config.BRIDGE)
+    config.CONFIG_FILE.write_text(toml)
+    config.settings.cache_clear()
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        configure("[approvals]\nwait_seconds = 1\n")
+        LOG.write_text("")
+        front("com.android.chrome")
+        oauth.FAILURES._hits.clear()
+        shutil.rmtree(approvals.DIR, ignore_errors=True)
+
+
+class Reports(Base):
+    def test_status(self) -> None:
+        r = core.call("local", "status")
+        self.assertEqual(r.code, 0)
+        self.assertIn("Battery: 81%, discharging", r.text)
+        self.assertIn("Memory: 5.5 GB free of 11.0 GB", r.text)
+        self.assertIn("Hottest sensor: 47.8 C (battery)  Hot", r.text)
+        self.assertIn("In front: com.android.chrome", r.text)
+
+    def test_apps_filter(self) -> None:
+        self.assertIn("com.whatsapp", core.call("local", "apps", {"filter": "whats"}).text)
+
+    def test_screen_text_and_tap_text(self) -> None:
+        txt = core.call("local", "screen_text").text
+        self.assertIn("* (980,2250) Send", txt)
+        self.assertIn("  (540,550) Hello there", txt)
+        self.assertEqual(core.call("local", "tap_text", {"text": "send"}).code, 0)
+        self.assertIn("shell input tap 980 2250", calls())
+
+    def test_screenshot_saved_in_sandbox_not_git(self) -> None:
+        r = core.call("local", "screenshot")
+        self.assertEqual(r.code, 0, r.text)
+        self.assertTrue(r.image.startswith(b"\x89PNG") or r.mime == "image/jpeg")
+        self.assertEqual(len(list((ROOTFS / "root/phone/screens").iterdir())), 1)
+        self.assertIn("screens/", (KIT / "templates/.gitignore").read_text())
+
+
+class Controls(Base):
+    def test_dnd_and_brightness(self) -> None:
+        core.call("local", "dnd", {"mode": "on"})
+        core.call("local", "brightness", {"level": 120})
+        self.assertIn("shell cmd notification set_dnd on", calls())
+        self.assertIn("shell settings put system screen_brightness 120", calls())
+
+    def test_bad_values_refused_before_anything_runs(self) -> None:
+        self.assertEqual(core.call("local", "dnd", {"mode": "loud"}).code, 1)
+        self.assertEqual(core.call("local", "tap", {"x": -5, "y": 1}).code, 1)
+        self.assertEqual(core.call("local", "key", {"key": "power; reboot"}).code, 1)
+        self.assertEqual(core.call("local", "open_app", {"package": "com.x; rm -rf /"}).code, 1)
+        self.assertNotIn("adb", calls())
+
+    def test_type_text_is_quoted_for_the_device_shell(self) -> None:
+        core.call("local", "type_text", {"text": "it's 50% off; ok"})
+        self.assertIn("""shell input text 'it'"'"'s%s50\\%%soff;%sok'""", calls())
+
+    def test_open_chat_never_sends_and_masks_number(self) -> None:
+        r = core.call("local", "open_chat", {"number": "+20 100 123 4567", "draft": "On my way"})
+        self.assertIn("Nothing was sent", r.text)
+        self.assertIn("am start -a android.intent.action.VIEW -d https://wa.me/201001234567?text=On%20my%20way "
+                      "-p com.whatsapp", calls())
+        last = audit.tail(1)[0]
+        self.assertEqual(last["args"], {"number": "<number ending 67>", "draft": "<9 characters>", "app": "whatsapp"})
+        self.assertNotIn("1001234567", (ROOTFS / "root/phone/.phone/actions.txt").read_text())
+
+    def test_blocked_apps(self) -> None:
+        self.assertIn("blocked list", core.call("local", "open_app", {"package": "com.mybank.app"}).text)
+        front("com.mybank.app")
+        for name, args in (("screenshot", {}), ("screen_text", {}), ("tap", {"x": 1, "y": 1})):
+            r = core.call("local", name, args)
+            self.assertEqual(r.code, 1)
+            self.assertIn("blocked list", r.text)
+        self.assertNotIn("screencap", calls())
+        self.assertNotIn("input tap", calls())
+
+
+class Policy(Base):
+    def test_deny_hides_and_refuses(self) -> None:
+        names = {a.name for a in core.visible("mcp")}
+        self.assertIn("status", names)
+        self.assertNotIn("claude_send", names)
+        r = core.call("mcp", "claude_send", {"text": "hi"})
+        self.assertIn("turned off", r.text)
+
+    def test_bad_level_fails_loudly(self) -> None:
+        configure('[mcp]\ncontrol = "yes please"\n')
+        with self.assertRaises(ValueError):
+            config.settings()
+
+    def test_isolated_by_default(self) -> None:
+        self.assertIn("--isolated", config.distro_login("true"))
+        configure("[sandbox]\nisolated = false\n")
+        self.assertNotIn("--isolated", config.distro_login("true"))
+        self.assertIn("isolated sandbox", core.call("mcp", "job_start", {"command": "true"}).text)
+
+
+class OkStep(Base):
+    def owner(self, allow: bool, after: float = 0.2) -> threading.Thread:
+        def press() -> None:
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if pending := approvals.pending():
+                    time.sleep(after)
+                    cli(["approve" if allow else "deny", pending[0].id])
+                    return
+                time.sleep(0.05)
+        t = threading.Thread(target=press)
+        t.start()
+        return t
+
+    def test_allow_runs_once(self) -> None:
+        configure("[approvals]\nwait_seconds = 5\n")
+        t = self.owner(allow=True)
+        r = core.call("mcp", "dnd", {"mode": "priority"})
+        t.join()
+        self.assertEqual(r.code, 0, r.text)
+        self.assertIn("set_dnd priority", calls())
+        self.assertIn("--button1 Allow", calls())
+        self.assertRegex(calls(), r"phone-bridge approve [0-9a-f]{6}")
+
+    def test_deny_does_nothing(self) -> None:
+        configure("[approvals]\nwait_seconds = 5\n")
+        t = self.owner(allow=False)
+        r = core.call("mcp", "tap", {"x": 5, "y": 5})
+        t.join()
+        self.assertIn("said no", r.text)
+        self.assertNotIn("input tap", calls())
+
+    def test_late_ok_through_approval_check(self) -> None:
+        r = core.call("mcp", "key", {"key": "home"})
+        self.assertEqual(r.code, 4)
+        rid = r.text.split("request ")[1][:6]
+        self.assertEqual(core.call("mcp", "approval_check", {"id": rid}).code, 4)
+        cli(["approve", rid])
+        self.assertIn("local", [e["via"] for e in audit.tail(50)])
+        self.assertEqual(core.call("local", "approval_check", {"id": rid}).code, 1)  # other channel can't spend it
+        self.assertEqual(core.call("mcp", "approval_check", {"id": rid}).code, 0)
+        self.assertIn("KEYCODE_HOME", calls())
+        self.assertIn("is used", core.call("mcp", "approval_check", {"id": rid}).text)  # no replay
+
+    def test_requests_are_private_files(self) -> None:
+        req = approvals.ask("mcp", "type_text", {"text": "secret"}, "Type text")
+        self.assertEqual(oct(req.path.stat().st_mode & 0o777), "0o600")
+        self.assertNotIn("secret", calls())  # the notification shows only the masked summary
+
+
+class Jobs(Base):
+    def test_job_runs_reports_and_is_seen_once(self) -> None:
+        r = core.call("mcp", "job_list")
+        self.assertEqual(r.code, 0)
+        configure('[mcp]\njob = "allow"\n')
+        r = core.call("mcp", "job_start", {"command": "echo building; echo token=abc >&2; exit 3", "name": "build"})
+        jid = r.text.split()[2]
+        done = core.call("mcp", "job_wait", {"id": jid, "seconds": 20})
+        self.assertIn("failed, exit 3", done.text)
+        self.assertIn("building", done.text)
+        summary = (ROOTFS / f"root/phone/.phone/jobs/{jid}.md").read_text()
+        self.assertIn("exit 3", summary)
+        self.assertEqual(summary, (ROOTFS / "root/phone/.phone/last-job.md").read_text())
+        note = next(ln for ln in calls().splitlines() if "pk-job-" in ln)
+        self.assertIn("Phone job failed: build", note)
+        self.assertNotIn("token=abc", note)  # notifications carry name and exit code only
+        self.assertIn("--isolated", calls())
+
+    def test_overview_reports_finished_job_once(self) -> None:
+        job = jobs.start("tiny", "true")
+        for _ in range(100):
+            if jobs.get(job.id).state != "running":
+                break
+            time.sleep(0.1)
+        first = core.call("mcp", "overview").text
+        self.assertIn("Finished since last look", first)
+        self.assertIn(f"{job.id} tiny: done", first)
+        self.assertNotIn(f"{job.id} tiny", core.call("mcp", "overview").text)
+
+    def test_change_log_committed_to_sandbox_git(self) -> None:
+        repo = ROOTFS / "root/phone"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        core.call("local", "status")
+        self.assertTrue(audit.commit())
+        log = subprocess.run(["git", "-C", str(repo), "log", "--format=%an: %s", "--", ".phone"],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn("Phone bridge: Phone actions and job results", log)
+
+
+class ClaudeSession(Base):
+    def test_off_by_default_then_opt_in(self) -> None:
+        self.assertIn("turned off", core.call("mcp", "claude_start").text)
+        configure('[mcp]\nclaude = "allow"\n')
+        self.assertIn("Started", core.call("mcp", "claude_start").text)
+        self.assertRegex(calls(), r"tmux new-session -d -s pk-claude .*--isolated .*exec claude --settings")
+        core.call("mcp", "claude_send", {"text": "list files"})
+        self.assertIn("tmux send-keys -t pk-claude -l -- list files", calls())
+        self.assertEqual(core.call("mcp", "claude_keys", {"keys": ["1", "enter"]}).code, 0)
+        self.assertEqual(core.call("mcp", "claude_keys", {"keys": ["rm -rf"]}).code, 1)
+        self.assertIn("> ready", core.call("mcp", "claude_read").text)
+        cli(["kill"])
+        self.assertIn("tmux kill-session -t pk-claude", calls())
+
+    def test_reading_needs_no_ok_but_typing_does(self) -> None:
+        configure('[mcp]\nclaude = "ask"\n[approvals]\nwait_seconds = 0\n')
+        core.call("mcp", "claude_start")  # asks first: not started
+        self.assertNotIn("new-session", calls())
+        (T / "tmux.up").touch()
+        self.assertEqual(core.call("mcp", "claude_read").code, 0)
+        self.assertEqual(core.call("mcp", "claude_send", {"text": "x"}).code, 4)
+        (T / "tmux.up").unlink()
+
+
+class Spool(Base):
+    req = ROOTFS / "root/.phone-bridge/req"
+    res = ROOTFS / "root/.phone-bridge/res"
+
+    def ask(self, *argv: str) -> tuple[int, str]:
+        rid = secrets.token_hex(4)
+        self.req.mkdir(parents=True, exist_ok=True)
+        (self.req / f"{rid}.req").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        with ThreadPoolExecutor(1) as pool:
+            spool.poll_once(pool)
+        return int((self.res / f"{rid}.rc").read_text()), (self.res / f"{rid}.out").read_text()
+
+    def test_round_trip_and_cli_words(self) -> None:
+        code, out = self.ask("dnd", "alarms")
+        self.assertEqual(code, 0)
+        self.assertIn("Do Not Disturb: alarms", out)
+        code, out = self.ask("open-chat", "+201001234567", "--draft", "hi")
+        self.assertEqual(code, 0, out)
+        code, out = self.ask("help")
+        self.assertIn("job-start", out)
+        self.assertNotIn("claude-send", out)
+
+    def test_planted_link_is_never_written_through(self) -> None:
+        outside = T / "outside"
+        outside.mkdir()
+        shutil.rmtree(self.res, ignore_errors=True)
+        self.res.symlink_to(outside)
+        try:
+            with self.assertRaises(OSError):
+                self.ask("status")
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            self.res.unlink()
+
+    def test_client_end_to_end(self) -> None:
+        stop = threading.Event()
+        t = threading.Thread(target=spool.serve, args=(stop, 0.05))
+        t.start()
+        try:
+            env = {**os.environ, "PHONE_SPOOL": str(ROOTFS / "root/.phone-bridge")}
+            p = subprocess.run(["bash", str(KIT / "bridge/phone"), "status"], capture_output=True, text=True,
+                               env=env, timeout=30, check=False)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("Battery: 81%", p.stdout)
+            p = subprocess.run(["bash", str(KIT / "bridge/phone"), "tap", "nope", "1"], capture_output=True,
+                               text=True, env=env, timeout=30, check=False)
+            self.assertEqual(p.returncode, 1)
+        finally:
+            stop.set()
+            t.join()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Connector(Base):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.httpd = server.make_server(0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_port}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.open = urllib.request.build_opener(NoRedirect).open
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.shutdown()
+
+    def setUp(self) -> None:
+        super().setUp()
+        (config.BRIDGE / "public_url").write_text(self.base)
+        oauth.revoke_all()
+
+    def http(self, method: str, path: str, data: bytes | None = None, headers: dict | None = None):
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers or {})
+        try:
+            r = self.open(req, timeout=20)
+        except urllib.error.HTTPError as e:
+            r = e
+        return r.status, dict(r.headers), r.read()
+
+    def post_json(self, path: str, body: dict, token: str | None = None, **h):
+        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {}), **h}
+        s, hd, b = self.http("POST", path, json.dumps(body).encode(), headers)
+        return s, hd, json.loads(b) if b else None
+
+    def post_form(self, path: str, form: dict):
+        return self.http("POST", path, urlencode(form).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
+
+    def sign_in(self, redirect: str = "https://claude.ai/api/mcp/auth_callback") -> dict:
+        s, _, client = self.post_json("/register", {"redirect_uris": [redirect], "client_name": "Claude"})
+        self.assertEqual(s, 201)
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        q = {"response_type": "code", "client_id": client["client_id"], "redirect_uri": redirect,
+             "code_challenge": challenge, "code_challenge_method": "S256", "state": "xyz",
+             "resource": f"{self.base}/mcp", "scope": "phone offline_access"}
+        s, hd, page = self.http("GET", "/authorize?" + urlencode(q))
+        self.assertEqual(s, 200)
+        self.assertIn(b"pairing_code", page)
+        self.assertIn("frame-ancestors 'none'", hd["Content-Security-Policy"])
+        code = oauth.new_pairing_code()
+        s, _, page = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": "00000000"})
+        self.assertIn(b"isn&#x27;t right", page)
+        s, hd, _ = self.post_form("/authorize", {**q, "decision": "allow", "pairing_code": code})
+        self.assertEqual(s, 302)
+        loc = urlsplit(hd["Location"])
+        back = parse_qs(loc.query)
+        self.assertEqual(f"{loc.scheme}://{loc.netloc}{loc.path}", redirect)
+        self.assertEqual(back["state"], ["xyz"])
+        form = {"grant_type": "authorization_code", "code": back["code"][0], "redirect_uri": redirect,
+                "client_id": client["client_id"], "code_verifier": verifier, "resource": f"{self.base}/mcp"}
+        s, hd, body = self.post_form("/token", form)
+        self.assertEqual(s, 200, body)
+        self.assertEqual(hd["Cache-Control"], "no-store")
+        tok = json.loads(body)
+        s, _, again = self.post_form("/token", form)
+        self.assertEqual(json.loads(again)["error"], "invalid_grant")  # codes are single use
+        return {**tok, "client_id": client["client_id"]}
+
+    def test_discovery(self) -> None:
+        s, hd, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        self.assertEqual(s, 401)
+        self.assertIn(f'resource_metadata="{self.base}/.well-known/oauth-protected-resource"', hd["WWW-Authenticate"])
+        _, _, meta = self.http("GET", "/.well-known/oauth-protected-resource")
+        self.assertEqual(json.loads(meta)["resource"], f"{self.base}/mcp")
+        _, _, meta = self.http("GET", "/.well-known/oauth-authorization-server")
+        meta = json.loads(meta)
+        self.assertEqual(meta["code_challenge_methods_supported"], ["S256"])
+        self.assertEqual(meta["registration_endpoint"], f"{self.base}/register")
+
+    def test_registration_only_for_claude_return_addresses(self) -> None:
+        for bad in ("https://evil.example/cb", "http://10.0.0.5/cb", "javascript:alert(1)"):
+            s, _, b = self.post_json("/register", {"redirect_uris": [bad]})
+            self.assertEqual((s, b["error"]), (400, "invalid_redirect_uri"))
+        s, _, _ = self.post_json("/register", {"redirect_uris": ["http://localhost:53682/callback"]})
+        self.assertEqual(s, 201)
+
+    def test_full_flow_tools_and_refresh_rotation(self) -> None:
+        tok = self.sign_in()
+        s, _, init = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                        "clientInfo": {"name": "t", "version": "1"}}},
+                                    tok["access_token"])
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        self.assertIn("overview", init["result"]["instructions"])
+        s, _, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                 tok["access_token"])
+        self.assertEqual(s, 202)
+        _, _, tools = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                                     tok["access_token"])
+        by_name = {t["name"]: t for t in tools["result"]["tools"]}
+        self.assertTrue(by_name["status"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["tap"]["annotations"]["destructiveHint"])
+        self.assertNotIn("claude_send", by_name)
+        _, _, res = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                            "params": {"name": "screenshot", "arguments": {}}},
+                                   tok["access_token"])
+        self.assertIn("Waiting for the owner's OK", res["result"]["content"][0]["text"])  # screen asks first
+        _, _, res = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                            "params": {"name": "status", "arguments": {}}}, tok["access_token"])
+        self.assertFalse(res["result"]["isError"])
+        _, _, res = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                            "params": {"name": "nope", "arguments": {}}}, tok["access_token"])
+        self.assertEqual(res["error"]["code"], -32602)
+        refresh = {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": tok["client_id"]}
+        s, _, new = self.post_form("/token", refresh)
+        self.assertEqual(s, 200)
+        s, _, again = self.post_form("/token", refresh)
+        self.assertEqual(json.loads(again)["error"], "invalid_grant")  # rotated: the old one is spent
+        self.assertTrue(oauth.bearer_ok(f"Bearer {json.loads(new)['access_token']}"))
+
+    def test_pairing_code_locks_after_five_wrong_tries(self) -> None:
+        code = oauth.new_pairing_code()
+        for _ in range(5):
+            self.assertFalse(oauth.check_pairing_code("12345678" if code != "12345678" else "87654321"))
+        with self.assertRaises(oauth.OAuthError):
+            oauth.check_pairing_code(code)
+
+    def test_kill_switch_signs_everyone_out(self) -> None:
+        tok = self.sign_in()
+        self.assertTrue(oauth.bearer_ok(f"Bearer {tok['access_token']}"))
+        cli(["kill"])
+        self.assertFalse(oauth.bearer_ok(f"Bearer {tok['access_token']}"))
+        self.assertIn("Phone bridge switched off", calls())
+
+    def test_fixed_token_origin_and_rate_limit(self) -> None:
+        fixed = oauth.new_static_token()
+        s, _, b = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, fixed)
+        self.assertEqual((s, b["result"]), (200, {}))
+        s, _, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, fixed,
+                                 Origin="https://evil.example")
+        self.assertEqual(s, 403)
+        s, _, b = self.post_json("/mcp", [{"jsonrpc": "2.0", "id": 1, "method": "ping"}], fixed)
+        self.assertEqual(b["error"]["code"], -32600)
+        for _ in range(20):
+            self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, "wrong")
+        s, _, _ = self.post_json("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, fixed)
+        self.assertEqual(s, 429)
+
+    def test_secrets_stored_as_hashes_only(self) -> None:
+        tok = self.sign_in()
+        stored = (config.BRIDGE / "oauth.json").read_text()
+        self.assertNotIn(tok["access_token"], stored)
+        self.assertNotIn(tok["refresh_token"], stored)
+        self.assertEqual(oct((config.BRIDGE / "oauth.json").stat().st_mode & 0o777), "0o600")
+        self.assertNotIn("code=", (config.BRIDGE / "server.log").read_text())
+
+
+class Tunnel(Base):
+    def test_quick_tunnel_address_and_stop(self) -> None:
+        url = tunnel.start("quick", wait=10)
+        self.assertEqual(url, "https://quiet-fox-bright.trycloudflare.com")
+        self.assertEqual(server.base_url(), url)
+        self.assertIn("cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765", calls())
+        self.assertTrue(tunnel.stop())
+        self.assertIsNone(tunnel.running())
+
+    def test_named_tunnel_needs_its_address(self) -> None:
+        from phonekit.system import PhoneError
+        with self.assertRaises(PhoneError):
+            tunnel.start("named")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,7 +4,8 @@
 # Undoes setup.sh:
 #   1. Stops the wake word and removes its model, settings and start-at-boot file
 #   2. Backs up the sandbox (/root/phone, your change log) to ~/phone-sandbox-<time>.tar.gz
-#   3. Removes the phone-wake, phone-rc and phone-device-check commands and the kit copy
+#   3. Switches the phone bridge off (kill switch), removes the phone-wake, phone-rc,
+#      phone-device-check and phone-bridge commands and the kit copy
 #   4. Removes Ubuntu (with Claude Code, its sign-in and the sandbox), but only if
 #      setup.sh installed it. If Ubuntu was there before, it prints what to remove.
 #   5. Releases the wake lock and deletes ~/.phone-kit (logs, reports, state)
@@ -49,14 +50,18 @@ if ((BACKUP)) && [[ -n "$rootfs" && -d "$rootfs$PK_SANDBOX" ]]; then
   pk_run tar -czf "$HOME/phone-sandbox-$(date +%Y%m%d-%H%M%S).tar.gz" -C "$rootfs$(dirname "$PK_SANDBOX")" "$(basename "$PK_SANDBOX")"
 fi
 
-for cmd in phone-wake phone-rc phone-device-check; do
+if pk_has phone-bridge; then
+  if ((PK_DRY)); then pk_run phone-bridge kill; else phone-bridge kill || pk_warn "Couldn't switch the bridge off cleanly."; fi
+fi
+
+for cmd in phone-wake phone-rc phone-device-check phone-bridge; do
   [[ -L "$PREFIX/bin/$cmd" || -e "$PREFIX/bin/$cmd" ]] && pk_run rm -f "$PREFIX/bin/$cmd"
 done
 
 if ((remove_ubuntu)); then
   pk_run proot-distro remove "$PK_DISTRO"
 elif [[ -n "$rootfs" ]]; then
-  pk_run rm -rf "$rootfs$(dirname "$PK_RC_SETTINGS")"
+  pk_run rm -rf "$rootfs$(dirname "$PK_RC_SETTINGS")" "$rootfs$PK_SPOOL" "$rootfs/usr/local/bin/phone"
   cat <<'EOF'
 Ubuntu was kept (it was there before setup, or you passed --keep-ubuntu).
 To remove the rest by hand, run inside Ubuntu (proot-distro login ubuntu):
@@ -72,5 +77,5 @@ if ((PK_DRY)); then pk_run termux-wake-unlock; else pk_wake unlock; fi
 cat <<'EOF'
 Done. Optional, if nothing else uses them:
   pip uninstall -y sherpa-onnx sherpa-onnx-core
-  pkg uninstall proot-distro pulseaudio termux-api
+  pkg uninstall proot-distro pulseaudio termux-api android-tools cloudflared tmux
 EOF

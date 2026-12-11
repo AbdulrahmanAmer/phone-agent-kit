@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# phone-bridge: the phone's own side of the kit. It runs in Termux, outside Ubuntu, so
+# Claude can ask it for phone reports and controls but can't change its rules or its log.
+#
+#   phone-bridge start [--mcp] [--tunnel quick|named|none]   start (with the connector)
+#   phone-bridge kill                                        kill switch
+#   phone-bridge help                                        every command
+set -euo pipefail
+KIT_DIR="$(dirname "$(dirname "$(readlink -f "$0")")")"
+command -v python3 >/dev/null || { echo "Python isn't installed. Run: pkg install python" >&2; exit 1; }
+[[ "${1:-help}" == help ]] && set -- --help
+PYTHONPATH="$KIT_DIR/bridge${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m phonekit "$@"

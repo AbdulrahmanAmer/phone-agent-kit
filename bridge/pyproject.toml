@@ -1,0 +1,13 @@
+[project]
+name = "phonekit"
+version = "1.0.0"
+description = "Phone bridge for phone-agent-kit: reports, controls, jobs and an MCP connector, stdlib only"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "I", "PLE", "PLW", "RUF"]
+ignore = ["RUF001", "PLW0603"]

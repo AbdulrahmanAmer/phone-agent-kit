@@ -9,6 +9,9 @@ PK_STATE_DIR="$HOME/.phone-kit"
 PK_HOME="${PREFIX:-}/share/phone-agent-kit"         # installed copy of the kit
 PK_PD_DIR="${PREFIX:-}/var/lib/proot-distro"
 PK_DRY="${PK_DRY:-0}"                               # 1 = print changes instead of making them
+# Isolated: Ubuntu sees none of Termux's or Android's files (the bridge's rules, shared storage).
+PK_ISOLATED="${PHONE_ISOLATED:-1}"                  # 0 only for debugging
+PK_SPOOL="/root/.phone-bridge"                      # inside Ubuntu: requests to the bridge
 
 pk_ts()   { date +%H:%M:%S; }
 pk_log()  { printf '[%s] %s\n' "$(pk_ts)" "$*"; }
@@ -63,10 +66,19 @@ pk_rootfs() {
   return 1
 }
 
+pk_login_argv() {  # the proot-distro login words: isolated unless PHONE_ISOLATED=0
+  PK_LOGIN=(proot-distro login "$PK_DISTRO")
+  if ((PK_ISOLATED)); then PK_LOGIN+=(--isolated); fi
+  PK_LOGIN+=(--)
+}
+
+pk_login() { pk_login_argv; "${PK_LOGIN[@]}" "$@"; }  # pk_login COMMAND...: run it inside Ubuntu
+
 # Run a bash command line inside Ubuntu as root, with Claude Code on PATH.
 # pk_in_distro "commands" [timeout-seconds]
 pk_in_distro() {
-  local login=(proot-distro login "$PK_DISTRO" -- /bin/bash -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; $1")
+  pk_login_argv
+  local login=("${PK_LOGIN[@]}" /bin/bash -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; $1")
   if [[ -n "${2:-}" ]]; then timeout "$2" "${login[@]}"; else "${login[@]}"; fi
 }
 

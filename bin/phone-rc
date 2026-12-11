@@ -11,6 +11,7 @@
 # Settings (environment variables):
 #   PHONE_RC_NAME   name shown in Claude (default: Phone)
 #   PHONE_RC_SPAWN  same-dir or worktree (default: same-dir)
+#   PHONE_ISOLATED  1 (default): Ubuntu can't see Termux's or Android's files. 0 to debug only.
 
 set -euo pipefail
 KIT_DIR="$(dirname "$(dirname "$(readlink -f "$0")")")"
@@ -50,7 +51,7 @@ case "$cmd" in
                 echo "== Claude Code =="; claude --version
                 echo "== sandbox log =="; git log --oneline -n 5'
     ;;
-  shell)   proot-distro login "$PK_DISTRO" -- /bin/bash -c "cd '$PK_SANDBOX' && exec bash -i" ;;
+  shell)   pk_login /bin/bash -c "cd '$PK_SANDBOX' && exec bash -i" ;;
   version) in_sandbox 'claude --version' ;;
   unlock)  pk_wake unlock; echo "Wake lock released." ;;
   help|-h|--help) pk_help "$0" ;;

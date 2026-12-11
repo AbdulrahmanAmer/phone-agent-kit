@@ -190,7 +190,14 @@ stamp=$(date +%Y%m%d-%H%M%S)
 printf '%s\n' "$json" > "$OUT_DIR/device-$stamp.json"
 printf '%s\n' "$report" > "$OUT_DIR/device-$stamp.txt"
 if ((SANDBOX_COPY)) && [[ -n "$ROOTFS" && -d "$ROOTFS$PK_SANDBOX" ]]; then
-  printf '%s\n' "$json" > "$ROOTFS$PK_SANDBOX/device-report.json"
+  # Claude can turn these into links that point at Termux's files: never write through one.
+  if [[ -L "$ROOTFS/root" || -L "$ROOTFS$PK_SANDBOX" ]]; then
+    pk_warn "Skipped the copy in the sandbox: $PK_SANDBOX is a link."
+  else
+    tmp=$(mktemp "$ROOTFS$PK_SANDBOX/.device-report.XXXXXX")
+    printf '%s\n' "$json" > "$tmp"
+    mv -f "$tmp" "$ROOTFS$PK_SANDBOX/device-report.json"   # replaces a planted link, never follows it
+  fi
 fi
 
 if ((JSON_ONLY)); then

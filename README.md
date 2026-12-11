@@ -7,6 +7,12 @@ Turn an Android phone into a Claude Code computer with no PC. You get two things
 2. **Claude Code on the phone (phase 0).** Claude Code runs inside Ubuntu in Termux and
    connects with `claude remote-control`, so the phone shows up as a computer in Claude
    Duet and in claude.ai. Claude works in a sandbox folder that is a git repo.
+3. **Phone reports and controls (phase 1).** The phone bridge lets Claude read the battery,
+   storage, apps and screen, tap and type, set Do Not Disturb, open a WhatsApp chat without
+   sending, and run long jobs that notify you when they finish. Changes can ask you on the
+   phone first, and every action is logged. Use it from Claude Code on the phone, or add the
+   phone to Claude as a **custom connector** with no Claude Code at all.
+   See [docs/BRIDGE.md](docs/BRIDGE.md) and [docs/CONNECTOR.md](docs/CONNECTOR.md).
 
 Written for a MediaTek Dimensity 8350 phone, but it should work
 on any 64-bit ARM phone on Android 10 or later. **Nothing here has been run on a real
@@ -41,6 +47,11 @@ phone-wake stop
 phone-rc login          # sign in to Claude yourself (claude.ai account, not an API key)
 phone-rc start          # the phone appears as the computer "Phone" in Claude Duet
 phone-device-check      # chip, RAM, storage, GPU, battery, temperatures, model size
+
+phone-bridge adb-pair PORT CODE   # once, with Wireless debugging on (docs/BRIDGE.md)
+phone-bridge start      # Claude Code can now run `phone status`, `phone dnd on`, ...
+phone-bridge start --mcp          # also serve the custom connector through a tunnel
+phone-bridge kill       # kill switch
 ```
 
 ## Phase 0 success test (Gate 0)
@@ -53,6 +64,14 @@ phone-device-check      # chip, RAM, storage, GPU, battery, temperatures, model 
    If it doesn't, do the [keep-alive steps](#keep-it-running) and try again.
 
 Phase 0 passes when all three work.
+
+## Phase 1 success test (Gate 1)
+
+From a Claude Duet call, ask for these five on the phone: a battery and storage report, Do
+Not Disturb on, WhatsApp opened to a chat without sending, a screenshot described, and the
+list of installed apps. Gate 1 passes when at least 4 of 5 work with no PC, every change was
+asked first, and every change is in the sandbox's `git log`.
+[The commands behind each task.](docs/BRIDGE.md#the-five-gate-1-tasks)
 
 ## Keep it running
 
@@ -70,12 +89,13 @@ Android stops background apps. Do these once:
 
 | Command | What it does | What it changes |
 |---|---|---|
-| `setup.sh` | Runs everything below in order, with a wake lock during setup | Termux packages, `~/.phone-kit/`, `$PREFIX/share/phone-agent-kit/`, three commands in `$PREFIX/bin` |
+| `setup.sh` | Runs everything below in order, with a wake lock during setup | Termux packages, `~/.phone-kit/`, `$PREFIX/share/phone-agent-kit/`, four commands in `$PREFIX/bin` |
 | `phone-wake setup` | Installs `python`, `python-pip`, `pulseaudio`, `termux-api`, `bzip2`; installs the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) speech engine from hash-pinned wheels; downloads a 3.3M-parameter keyword model (checksum checked); asks for the microphone once | Termux packages, Python site-packages, `~/.phone-kit/wake/` |
 | `phone-wake start` | Records the mic with PulseAudio, spots the phrase on the phone's CPU, opens Claude Duet on a hit (5 s cooldown, short vibration) | Holds a wake lock while listening. Android shows the microphone dot |
-| `phone-rc` | Starts `claude remote-control --name Phone --spawn same-dir` in `/root/phone`, with ask-first permissions | Wake lock while running |
+| `phone-rc` | Starts `claude remote-control --name Phone --spawn same-dir` in `/root/phone`, with ask-first permissions, in the isolated sandbox (Ubuntu can't see Termux's or Android's files) | Wake lock while running |
 | `phone-device-check` | Read-only report; writes JSON and text to `~/.phone-kit/reports/` and copies the JSON into the sandbox for Claude | Report files only |
 | Ubuntu steps | `proot-distro install ubuntu`, then `curl`, `git` and Claude Code from Anthropic's installer (`https://claude.ai/install.sh`), version 2.1.321 or later | Ubuntu under `$PREFIX/var/lib/proot-distro/` |
+| `phone-bridge` | Phone reports and controls for Claude through adb to the phone itself, Termux:API and `am`; the OK step, the change log, background jobs; with `--mcp`, the custom connector and a Cloudflare tunnel | `~/.phone-kit/bridge/`, `~/.phone-kit/jobs/`, files under `/root/phone/.phone/` and `/root/phone/screens/`, a wake lock while running |
 | Sandbox | `/root/phone` in Ubuntu: a git repo with `CLAUDE.md` rules (stay in the folder, ask before installs or deletes, never send messages, commit after each task) | That folder |
 
 Your sign-in is never read, stored or printed by these scripts. You sign in yourself.
@@ -93,8 +113,8 @@ bash $PREFIX/share/phone-agent-kit/uninstall.sh            # asks first
 bash $PREFIX/share/phone-agent-kit/uninstall.sh --dry-run  # shows what it would remove
 ```
 
-It stops the wake word and deletes its model and settings, backs up the sandbox to
-`~/phone-sandbox-<time>.tar.gz`, removes the three commands and the kit copy, removes
+It stops the wake word and deletes its model and settings, switches the bridge off with its
+kill switch, backs up the sandbox to `~/phone-sandbox-<time>.tar.gz`, removes the four commands and the kit copy, removes
 Ubuntu only if setup installed it (`--keep-ubuntu` keeps it), and deletes `~/.phone-kit`
 (`--keep-logs` keeps it). It leaves the Termux packages and the speech engine and prints
 the commands to remove them. Remove only the wake word with `phone-wake remove`.
@@ -134,7 +154,7 @@ If the app can't be found, run `phone-wake app` to see what was detected, and
 
 On a Linux machine, not on a phone:
 
-- `tests/run-tests.sh`: 56 checks with a fake Termux, fake sysfs and procfs, a fake
+- `tests/run-tests.sh`: 58 checks with a fake Termux, fake sysfs and procfs, a fake
   proot-distro (both its new and old folder layouts), fake apt and installer, and fake
   `am`, `pm`, PulseAudio and microphone. It covers dry runs changing nothing, a full
   install, re-runs being idempotent, `phone-rc` arguments, the device report's numbers,
@@ -144,12 +164,22 @@ On a Linux machine, not on a phone:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `shellcheck` on every script, with no warnings.
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 33 tests of the bridge with fake
+  adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
+  and control, refusing bad values before anything runs, blocked apps, masking in the log,
+  the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
+  their notifications, the change log reaching `git log`, the Claude Code session option,
+  the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
+  (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
+  and MCP itself.
+- `shellcheck` on every script and `ruff` on the Python, with no warnings.
 
 Not tested: anything on Android. That includes whether Termux's pip accepts the Android
 wheels (the kit falls back to unpacking the same hash-checked wheels), microphone access
-through PulseAudio, opening Claude Duet from the background, battery drain, and Claude
-Code under proot on this phone.
+through PulseAudio, opening Claude Duet from the background, battery drain, Claude
+Code under proot on this phone, whether Claude Code runs under `--isolated`, adb to the
+phone itself and finding its port by mDNS, the notification buttons, and the connector
+against claude.ai through a real tunnel.
 
 ## Sources
 
@@ -160,6 +190,10 @@ Code under proot on this phone.
 - sherpa-onnx Android wheels for Termux: <https://pypi.org/project/sherpa-onnx/#files>
   and <https://github.com/k2-fsa/sherpa-onnx/pull/3922>
 - Termux:API: <https://github.com/termux/termux-api>
+- MCP transport (streamable HTTP) and authorization: <https://modelcontextprotocol.io/specification/2025-11-25>
+- Claude custom connectors: <https://claude.com/docs/connectors/custom> and
+  <https://claude.com/docs/connectors/building/authentication>
+- Cloudflare quick tunnels: <https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/>
 
 ## License
 

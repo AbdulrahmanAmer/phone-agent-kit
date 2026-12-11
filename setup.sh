@@ -4,8 +4,10 @@
 # Turns an Android phone into a Claude Code computer, with no PC. Runs in Termux.
 #   - "Hey Claude" wake word: listens offline and opens Claude Duet (phone-wake)
 #   - Ubuntu (proot-distro) with Claude Code from Anthropic's official installer
-#   - A sandbox folder, /root/phone in Ubuntu, that is a git repo
-#   - Commands: phone-wake, phone-rc, phone-device-check
+#   - A sandbox folder, /root/phone in Ubuntu, that is a git repo, isolated from Android's files
+#   - The phone bridge: phone reports and controls for Claude, with an OK step on the phone,
+#     a change log, job-done notifications, and an optional custom connector (MCP)
+#   - Commands: phone-wake, phone-rc, phone-device-check, phone-bridge; `phone` inside Ubuntu
 #
 # Safe to re-run: each step skips what is already done.
 # It never reads, stores or prints your sign-in. You sign in yourself.
@@ -21,9 +23,11 @@ KIT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 MIN_FREE_MB=3072   # Ubuntu + Claude Code take about 2 GB
 ASSUME_YES=0 SKIP_UPGRADE=0 LOGIN=ask WAKE=1 CLAUDE=1
 APT_KEEP_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake wake/listen.py wake/requirements.txt
+KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/listen.py wake/requirements.txt
            device-check.sh setup.sh uninstall.sh
-           templates/CLAUDE.md templates/.gitignore templates/rc-settings.json)
+           templates/CLAUDE.md templates/.gitignore templates/rc-settings.json templates/bridge-config.toml
+           bridge/phone bridge/pyproject.toml "$KIT_DIR"/bridge/phonekit/*.py)
+KIT_FILES=("${KIT_FILES[@]#"$KIT_DIR/"}")
 
 usage() {
   pk_help "$0"
@@ -103,20 +107,28 @@ keep_awake() { if ((PK_DRY)); then pk_run termux-wake-lock; else pk_wake lock; f
 termux_packages() {
   if ((SKIP_UPGRADE)); then pk_warn "Skipping pkg upgrade."; else pk_run pkg upgrade -y "${APT_KEEP_CONF[@]}"; fi
   ((CLAUDE)) || return 0
-  if pk_has proot-distro; then pk_log "proot-distro already installed."; else pk_run pkg install -y proot-distro; fi
+  local pkgs=() tool
+  # tool:package. The bridge needs Python, Termux:API (battery, notifications) and adb.
+  for tool in proot-distro:proot-distro python3:python termux-notification:termux-api adb:android-tools; do
+    pk_has "${tool%%:*}" || pkgs+=("${tool#*:}")
+  done
+  if ((${#pkgs[@]})); then pk_run pkg install -y "${pkgs[@]}"; else pk_log "Termux packages already installed."; fi
 }
 
 install_kit() {  # copy the kit to $PREFIX/share and link its commands into $PREFIX/bin
   if [[ "$KIT_DIR" != "$PK_HOME" ]]; then
     local f mode
     for f in "${KIT_FILES[@]}"; do
-      mode=644; [[ "$f" == bin/* || "$f" == *.py || ( "$f" == *.sh && "$f" != lib/* ) ]] && mode=755
+      mode=644; [[ "$f" == bin/* || "$f" == wake/*.py || "$f" == bridge/phone || ( "$f" == *.sh && "$f" != lib/* ) ]] && mode=755
       pk_copy "$KIT_DIR/$f" "$PK_HOME/$f" "$mode"
     done
   fi
   pk_run ln -sf "$PK_HOME/bin/phone-wake" "$PREFIX/bin/phone-wake"
   pk_run ln -sf "$PK_HOME/bin/phone-rc" "$PREFIX/bin/phone-rc"
   pk_run ln -sf "$PK_HOME/device-check.sh" "$PREFIX/bin/phone-device-check"
+  pk_run ln -sf "$PK_HOME/bin/phone-bridge" "$PREFIX/bin/phone-bridge"
+  local cfg="$PK_STATE_DIR/bridge/config.toml"
+  if [[ -e "$cfg" ]]; then pk_log "Keeping your $cfg"; else pk_copy "$KIT_DIR/templates/bridge-config.toml" "$cfg" 600; fi
 }
 
 wake_word() {  # a dry run shows phone-wake's own steps, from this copy of the kit
@@ -180,6 +192,8 @@ make_sandbox() {
     else pk_copy "$KIT_DIR/templates/$f" "$rootfs$PK_SANDBOX/$f"; fi
   done
   pk_copy "$KIT_DIR/templates/rc-settings.json" "$rootfs$PK_RC_SETTINGS" 644
+  pk_copy "$KIT_DIR/bridge/phone" "$rootfs/usr/local/bin/phone" 755
+  pk_run mkdir -p "$rootfs$PK_SPOOL/req" "$rootfs$PK_SPOOL/res" "$rootfs$PK_SANDBOX/.phone"
   in_distro "set -e
 cd $PK_SANDBOX
 [ -d .git ] || git init -q
@@ -225,6 +239,8 @@ EOF
 ((CLAUDE)) && cat <<'EOF'
   - phone-rc login        sign in, if you haven't
   - phone-device-check    RAM, storage, chip, temperatures, model size
+  - phone-bridge start    phone reports and controls for Claude (see docs/BRIDGE.md);
+                          turn on Wireless debugging and run phone-bridge adb-pair once first
   - phone-rc start        start Remote Control as the computer "Phone"
                           First time: answer y to "Trust /root/phone?" and "Enable Remote Control?"
   - In Claude Duet, ask for a task on your computer "Phone",

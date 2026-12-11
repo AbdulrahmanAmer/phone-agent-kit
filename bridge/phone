@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# phone: ask the phone for a report or an action. Runs inside Ubuntu; the bridge in Termux
+# answers, checks its rules, may ask the owner on the phone first, and logs every call.
+#
+#   phone help                 every action
+#   phone overview             start here
+#   phone job-wait ID          wait until a job ends, however long (run it in the background)
+set -euo pipefail
+SPOOL="${PHONE_SPOOL:-/root/.phone-bridge}"
+TIMEOUT="${PHONE_TIMEOUT:-120}"   # the OK step can take 45 s, job-wait 50 s
+
+[[ -d "$SPOOL/req" ]] || { echo "The phone bridge isn't set up. In Termux run: phone-bridge start" >&2; exit 3; }
+
+ask() {  # ask ACTION [VALUES...]: prints the answer and returns its code (4 = still waiting)
+  local id rc
+  id="$(date +%s)-$$-$RANDOM"
+  printf '%s\0' "$@" > "$SPOOL/req/.$id"
+  mv "$SPOOL/req/.$id" "$SPOOL/req/$id.req"
+  local deadline=$((SECONDS + TIMEOUT))
+  until [[ -f "$SPOOL/res/$id.rc" ]]; do
+    if ((SECONDS >= deadline)); then
+      rm -f "$SPOOL/req/$id.req"
+      echo "No answer from the phone bridge. In Termux: phone-bridge status" >&2
+      return 3
+    fi
+    sleep 0.2
+  done
+  cat "$SPOOL/res/$id.out" 2>/dev/null || true
+  rc="$(<"$SPOOL/res/$id.rc")"
+  rm -f "$SPOOL/res/$id.out" "$SPOOL/res/$id.rc"
+  [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+  return "$rc"
+}
+
+if [[ "${1:-}" == job-wait ]]; then
+  shift
+  while :; do
+    rc=0
+    out="$(ask job-wait "$@")" || rc=$?
+    ((rc == 4)) || { printf '%s\n' "$out"; exit "$rc"; }
+  done
+fi
+ask "${@:-help}"
