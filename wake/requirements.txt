@@ -1,0 +1,3 @@
+# Speech engine for phone-wake. Pinned with hashes of the Android (Termux, Python 3.14) wheels.
+sherpa-onnx==2.0.4 --hash=sha256:c0b6a51477e17c93f7f129b614f2babb07f5b6b0870d846b9013a60ca567278d
+sherpa-onnx-core==2.0.4 --hash=sha256:214afcc98a2a29c355e8597f18b19883d82085f180c9aac12e3cb1bd182185c2

@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# phone-wake: say "Hey Claude" and the phone opens Claude Duet. It listens on the
+# phone itself, offline, with a 20 MB speech model. No audio leaves the phone.
+#
+#   phone-wake setup               Install the listener and ask for the microphone once
+#   phone-wake start               Listen in the background (keeps the phone awake)
+#   phone-wake stop                Stop listening
+#   phone-wake status              Is it listening? Which phrase and app?
+#   phone-wake phrase "hey jarvis" Change the wake phrase (default: hey claude)
+#   phone-wake app [PACKAGE]       Show or set the app a wake opens
+#   phone-wake open                Open Claude Duet now, exactly as a wake does
+#   phone-wake test [FILE.wav]     Check the engine (or your phrase in a 16 kHz mono WAV)
+#   phone-wake boot on|off         Start listening when the phone starts (needs Termux:Boot)
+#   phone-wake log                 Show the last lines of the listener's log
+#   phone-wake remove              Remove the listener, its model and its settings
+#
+# Settings are in ~/.phone-kit/wake/config. OPEN_MODE=assist presses the assistant
+# key through Shizuku's rish instead of opening the app; that starts voice only if
+# Claude Duet is your default digital assistant. THRESHOLD (0.05 to 0.9): raise it
+# if it wakes by mistake, lower it if it misses you.
+
+set -Eeuo pipefail
+KIT_DIR="$(dirname "$(dirname "$(readlink -f "$0")")")"
+# shellcheck source=lib/common.sh
+. "$KIT_DIR/lib/common.sh"
+
+WAKE_DIR="$PK_STATE_DIR/wake"
+MODEL_DIR="$WAKE_DIR/model"
+CONFIG="$WAKE_DIR/config"
+PID_FILE="$WAKE_DIR/listener.pid"
+LOG="$WAKE_DIR/listener.log"
+BOOT_FILE="$HOME/.termux/boot/phone-wake"
+LISTEN="$KIT_DIR/wake/listen.py"
+SELF="$(readlink -f "$0")"
+
+MODEL_NAME="sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/$MODEL_NAME.tar.bz2"
+MODEL_SHA256="f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"
+WHEEL_PLATFORM="android_24_arm64_v8a"   # sherpa-onnx's wheels built for Termux's Python
+PY_WANT="3.14"
+PKGS=(python python-pip pulseaudio termux-api bzip2)
+
+PHRASE="hey claude" APP="" OPEN_MODE="app" THRESHOLD="0.2" BOOST="2.0"
+# shellcheck disable=SC1090
+[[ -f "$CONFIG" ]] && . "$CONFIG"
+
+config_set() {  # config_set KEY VALUE
+  mkdir -p "$WAKE_DIR"
+  { grep -v "^$1=" "$CONFIG" 2>/dev/null || true; printf '%s=%q\n' "$1" "$2"; } > "$CONFIG.tmp"
+  mv "$CONFIG.tmp" "$CONFIG"
+  printf -v "$1" '%s' "$2"
+}
+
+listen() { python3 "$LISTEN" --model-dir "$MODEL_DIR" --threshold "$THRESHOLD" --boost "$BOOST" "$@"; }
+
+running_pid() {
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
+}
+
+find_app() {  # the Claude Duet package: config, else the one Anthropic app that isn't the regular Claude app
+  [[ -n "$APP" ]] && { printf '%s' "$APP"; return 0; }
+  local duet
+  mapfile -t duet < <({ pm list packages 2>/dev/null || cmd package list packages 2>/dev/null; } |
+    sed -n 's/^package://p' | grep -i anthropic | grep -vx 'com.anthropic.claude' | sort)
+  case ${#duet[@]} in
+    1) printf '%s' "${duet[0]}" ;;
+    0) pk_die "Can't find Claude Duet's app. Find its package name and run: phone-wake app <package>" ;;
+    *) pk_die "More than one Anthropic app: ${duet[*]}. Pick one with: phone-wake app <package>" ;;
+  esac
+}
+
+open_duet() {
+  pk_has termux-vibrate && termux-vibrate -d 60 >/dev/null 2>&1 &
+  if [[ "$OPEN_MODE" == assist ]]; then
+    pk_has rish || pk_die "OPEN_MODE=assist needs Shizuku's rish. Set OPEN_MODE=app in $CONFIG."
+    rish -c 'input keyevent KEYCODE_ASSIST'
+  else
+    am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+      -f 0x10200000 -p "$(find_app)" >/dev/null
+  fi
+}
+
+mic_ready() {  # PulseAudio running with Android's microphone as its source
+  pulseaudio --check 2>/dev/null || pulseaudio --start --exit-idle-time=-1
+  pactl list short modules | grep -q module-sles-source || pactl load-module module-sles-source >/dev/null
+}
+
+scratch_dir() { if ((PK_DRY)); then echo "<temp-dir>"; else mktemp -d; fi; }
+
+install_engine() {
+  if python3 -c 'import sherpa_onnx' 2>/dev/null; then pk_log "Speech engine already installed."; return 0; fi
+  local req="$KIT_DIR/wake/requirements.txt"
+  pk_run python3 -m pip install --only-binary=:all: --require-hashes -r "$req" && return 0
+  # pip on some Termux builds doesn't recognise Android wheel tags. Fetch the same
+  # hash-checked wheels and unpack them where they're built to live.
+  pk_warn "pip didn't take the Android wheels; unpacking them directly."
+  local tmp site
+  tmp=$(scratch_dir)
+  site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+  pk_run python3 -m pip download --no-deps --only-binary=:all: --platform "$WHEEL_PLATFORM" \
+    --python-version "$PY_WANT" --implementation cp --require-hashes -r "$req" -d "$tmp"
+  for w in "$tmp"/*.whl; do pk_run python3 -m zipfile -e "$w" "$site"; done
+  pk_run rm -rf "$tmp"
+  ((PK_DRY)) || python3 -c 'import sherpa_onnx' || pk_die "The speech engine didn't load. See the lines above."
+}
+
+install_model() {
+  if [[ -f "$MODEL_DIR/tokens.txt" ]]; then pk_log "Wake model already downloaded."; return 0; fi
+  local tmp
+  tmp=$(scratch_dir)
+  pk_run curl -fL --retry 3 -o "$tmp/model.tar.bz2" "$MODEL_URL"
+  if ((!PK_DRY)); then
+    echo "$MODEL_SHA256  $tmp/model.tar.bz2" | sha256sum -c --quiet - || pk_die "The model download didn't match its checksum."
+  fi
+  pk_run tar -xjf "$tmp/model.tar.bz2" -C "$tmp"
+  pk_run mkdir -p "$WAKE_DIR"
+  pk_run mv "$tmp/$MODEL_NAME" "$MODEL_DIR"
+  pk_run rm -rf "$tmp"
+}
+
+cmd_setup() {
+  pk_is_termux || pk_die "Run this inside the Termux app."
+  [[ "$(uname -m)" == aarch64 ]] || pk_die "This needs a 64-bit ARM phone."
+  pk_step "1/5 Termux packages: ${PKGS[*]}"
+  pk_run pkg install -y "${PKGS[@]}"
+  local py
+  py=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo none)
+  ((PK_DRY)) || [[ "$py" == "$PY_WANT" ]] || pk_die "Termux has Python $py; the speech engine needs $PY_WANT. Run: pkg upgrade"
+  pk_step "2/5 Speech engine (sherpa-onnx, about 15 MB)"
+  install_engine
+  pk_step "3/5 Wake model (about 18 MB, checksum verified)"
+  install_model
+  pk_step "4/5 Microphone permission"
+  if ((PK_DRY)); then pk_run termux-microphone-record -l 1 -f "$WAKE_DIR/mic-check.m4a"
+  else
+    pk_log "Allow the microphone if Android asks. This needs the Termux:API app (F-Droid or GitHub)."
+    timeout 20 termux-microphone-record -l 1 -f "$WAKE_DIR/mic-check.m4a" >/dev/null 2>&1 || true
+    sleep 2; termux-microphone-record -q >/dev/null 2>&1 || true
+    rm -f "$WAKE_DIR/mic-check.m4a"
+  fi
+  pk_step "5/5 Checking the engine on the model's sample recording"
+  ((PK_DRY)) && return 0
+  check_engine
+  pk_log "Done. Say \"$PHRASE\" after: phone-wake start"
+}
+
+cmd_test() {
+  if [[ -n "${1:-}" ]]; then listen --phrase "$PHRASE" --test-wav "$1"; else check_engine; fi
+}
+
+check_engine() {
+  listen --phrase "light up" --test-wav "$MODEL_DIR/test_wavs/0.wav" >/dev/null 2>&1 \
+    || pk_die "The engine didn't spot the sample phrase. Re-run: phone-wake setup"
+  pk_log "Engine works: it spotted \"light up\" in the sample recording."
+  pk_log "\"$PHRASE\" is spelled for the model as: $(listen --phrase "$PHRASE" --print-tokens)"
+}
+
+cmd_start() {
+  [[ -f "$MODEL_DIR/tokens.txt" ]] || pk_die "Not set up yet. Run: phone-wake setup"
+  local pid
+  if pid=$(running_pid); then pk_log "Already listening (pid $pid)."; return 0; fi
+  [[ "$OPEN_MODE" == assist ]] || find_app >/dev/null
+  mic_ready
+  pk_wake lock
+  nohup python3 "$LISTEN" --model-dir "$MODEL_DIR" --phrase "$PHRASE" --threshold "$THRESHOLD" \
+    --boost "$BOOST" --on-detect "$(printf 'bash %q open' "$SELF")" >>"$LOG" 2>&1 &
+  echo $! > "$PID_FILE"
+  sleep 3
+  running_pid >/dev/null || pk_die "The listener stopped right away. See: phone-wake log"
+  pk_log "Listening for \"$PHRASE\". Android shows the microphone dot while it listens. Stop with: phone-wake stop"
+}
+
+cmd_stop() {
+  local pid
+  if pid=$(running_pid); then
+    kill "$pid"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    pk_log "Stopped listening."
+  else
+    pk_log "Wasn't listening."
+  fi
+  rm -f "$PID_FILE"
+  pk_wake unlock
+}
+
+cmd_status() {
+  local pid app
+  pid=$(running_pid) && echo "Listening: yes (pid $pid)" || echo "Listening: no"
+  echo "Phrase: $PHRASE   Threshold: $THRESHOLD   Open mode: $OPEN_MODE"
+  app=$(find_app 2>&1) && echo "Opens: $app" || echo "Opens: ? ($app)"
+  [[ -f "$MODEL_DIR/tokens.txt" ]] && echo "Model: installed" || echo "Model: not installed (phone-wake setup)"
+  [[ -f "$BOOT_FILE" ]] && echo "Start at boot: on" || echo "Start at boot: off"
+}
+
+cmd_phrase() {
+  [[ -n "${1:-}" ]] || { echo "$PHRASE"; return 0; }
+  local tokens
+  tokens=$(listen --phrase "$1" --print-tokens) || pk_die "The model can't use that phrase."
+  config_set PHRASE "$1"
+  pk_log "Wake phrase is now \"$1\" ($tokens). Two or three words work best."
+  if running_pid >/dev/null; then cmd_stop; cmd_start; fi
+}
+
+cmd_app() {
+  [[ -n "${1:-}" ]] || { find_app; echo; return 0; }
+  config_set APP "$1"
+  pk_log "A wake now opens $1. Try it: phone-wake open"
+}
+
+cmd_boot() {
+  case "${1:-}" in
+    on)  mkdir -p "$(dirname "$BOOT_FILE")"
+         printf '#!/data/data/com.termux/files/usr/bin/sh\nexec %q start\n' "$SELF" > "$BOOT_FILE"
+         chmod 755 "$BOOT_FILE"
+         pk_log "On. Open the Termux:Boot app once so Android lets it run at startup." ;;
+    off) rm -f "$BOOT_FILE"; pk_log "Off." ;;
+    *)   pk_die "Use: phone-wake boot on|off" ;;
+  esac
+}
+
+cmd_remove() {
+  cmd_stop
+  rm -rf "$WAKE_DIR" "$BOOT_FILE"
+  pk_log "Removed the listener, model and settings. To remove the engine too: pip uninstall -y sherpa-onnx sherpa-onnx-core"
+}
+
+case "${1:-help}" in
+  setup|start|stop|status|phrase|app|open|test|boot|remove|log) ;;
+  help|-h|--help) pk_help "$0"; exit 0 ;;
+  *) pk_die "Unknown command '$1'. Try: phone-wake help" ;;
+esac
+cmd=$1; shift
+case "$cmd" in
+  open) open_duet ;;
+  log)  tail -n 40 "$LOG" 2>/dev/null || echo "No log yet." ;;
+  *)    "cmd_$cmd" "$@" ;;
+esac

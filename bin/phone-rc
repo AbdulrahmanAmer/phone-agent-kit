@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# phone-rc: run Claude Code on this phone, inside Ubuntu (proot-distro).
+#
+#   phone-rc start [extra flags]   Start Remote Control as the computer "Phone"
+#   phone-rc login                 Sign in to Claude (opens a link; you paste a code)
+#   phone-rc check                 Phase 0 quick check: uname, memory, Claude version
+#   phone-rc shell                 Open a shell in the sandbox folder
+#   phone-rc version               Print the Claude Code version
+#   phone-rc unlock                Release the Termux wake lock
+#
+# Settings (environment variables):
+#   PHONE_RC_NAME   name shown in Claude (default: Phone)
+#   PHONE_RC_SPAWN  same-dir or worktree (default: same-dir)
+
+set -euo pipefail
+KIT_DIR="$(dirname "$(dirname "$(readlink -f "$0")")")"
+# shellcheck source=lib/common.sh
+. "$KIT_DIR/lib/common.sh"
+
+NAME="${PHONE_RC_NAME:-Phone}"
+SPAWN="${PHONE_RC_SPAWN:-same-dir}"
+
+pk_has proot-distro || pk_die "proot-distro isn't installed. Run setup.sh first."
+pk_rootfs >/dev/null || pk_die "Ubuntu isn't installed. Run setup.sh first."
+
+in_sandbox() { pk_in_distro "cd '$PK_SANDBOX' && $1"; }
+quoted() { (($#)) && printf ' %q' "$@"; return 0; }
+
+cmd="${1:-help}"
+(($#)) && shift
+
+case "$cmd" in
+  start)
+    [[ "$SPAWN" == same-dir || "$SPAWN" == worktree ]] || pk_die "PHONE_RC_SPAWN must be same-dir or worktree."
+    pk_wake lock
+    echo "Starting Remote Control as \"$NAME\" in $PK_SANDBOX. Press Ctrl+C to stop."
+    status=0
+    in_sandbox "exec claude remote-control --name $(printf '%q' "$NAME") --spawn $SPAWN --settings $PK_RC_SETTINGS$(quoted "$@")" || status=$?
+    pk_wake unlock
+    exit "$status"
+    ;;
+  login)
+    echo "Opening Claude sign-in. Pick your claude.ai account (Pro/Max), not an API key."
+    echo "If the link doesn't open, copy it into your browser, approve, and paste the code here."
+    in_sandbox "exec claude auth login$(quoted "$@")"
+    ;;
+  check)
+    in_sandbox 'echo "== uname =="; uname -a
+                echo "== memory =="; free -h
+                echo "== Claude Code =="; claude --version
+                echo "== sandbox log =="; git log --oneline -n 5'
+    ;;
+  shell)   proot-distro login "$PK_DISTRO" -- /bin/bash -c "cd '$PK_SANDBOX' && exec bash -i" ;;
+  version) in_sandbox 'claude --version' ;;
+  unlock)  pk_wake unlock; echo "Wake lock released." ;;
+  help|-h|--help) pk_help "$0" ;;
+  *) pk_die "Unknown command '$cmd'. Try: phone-rc help" ;;
+esac

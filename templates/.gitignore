@@ -1,0 +1,9 @@
+# Keep big or private files out of the change log
+*.gguf
+*.bin
+*.safetensors
+models/
+*.apk
+build/
+.gradle/
+*.log

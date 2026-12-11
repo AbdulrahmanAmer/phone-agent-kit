@@ -1,0 +1,166 @@
+# phone-agent-kit
+
+Turn an Android phone into a Claude Code computer with no PC. You get two things:
+
+1. **"Hey Claude" wake word.** The phone listens offline and opens Claude Duet when you
+   say the phrase. You then tap the voice button once (see [the honest limit](#the-honest-limit)).
+2. **Claude Code on the phone (phase 0).** Claude Code runs inside Ubuntu in Termux and
+   connects with `claude remote-control`, so the phone shows up as a computer in Claude
+   Duet and in claude.ai. Claude works in a sandbox folder that is a git repo.
+
+Written for a MediaTek Dimensity 8350 phone, but it should work
+on any 64-bit ARM phone on Android 10 or later. **Nothing here has been run on a real
+phone yet.** See [What was tested](#what-was-tested).
+
+## Install
+
+You need [Termux](https://github.com/termux/termux-app) from F-Droid or GitHub (not
+Google Play), plus the **Termux:API** app from the same place for the microphone.
+Open Termux and paste:
+
+```bash
+pkg update -y && pkg install -y git && git clone https://github.com/AbdulrahmanAmer/phone-agent-kit ~/phone-agent-kit && bash ~/phone-agent-kit/setup.sh
+```
+
+Only the wake word (about 40 MB, no Ubuntu):
+
+```bash
+bash ~/phone-agent-kit/setup.sh --wake-only
+```
+
+See every step without changing anything: `bash ~/phone-agent-kit/setup.sh --dry-run`.
+Setup is safe to re-run; it skips what is already done and logs to `~/.phone-kit/logs/`.
+
+## Use it
+
+```bash
+phone-wake start        # listen for "Hey Claude"
+phone-wake phrase "hey jarvis"   # change the phrase (two or three words work best)
+phone-wake stop
+
+phone-rc login          # sign in to Claude yourself (claude.ai account, not an API key)
+phone-rc start          # the phone appears as the computer "Phone" in Claude Duet
+phone-device-check      # chip, RAM, storage, GPU, battery, temperatures, model size
+```
+
+## Phase 0 success test (Gate 0)
+
+1. `phone-rc start`. The first time, answer `y` to "Trust /root/phone?" and
+   "Enable Remote Control?".
+2. In Claude Duet, ask for a task on your computer **Phone**, for example
+   "print uname -a and free memory". It should answer from the phone.
+3. Turn the screen off for 30 minutes, then ask again. It should still answer.
+   If it doesn't, do the [keep-alive steps](#keep-it-running) and try again.
+
+Phase 0 passes when all three work.
+
+## Keep it running
+
+Android stops background apps. Do these once:
+
+- **Android 12 or later:** Settings → Developer options → turn on
+  "Disable child process restrictions" (or the phantom process killer stops Claude Code).
+- Settings → Apps → Termux → Battery → **Unrestricted**. Do the same for Termux:API.
+- For the wake word to open an app while Termux is in the background:
+  Settings → Apps → Termux → **Display over other apps** → allow.
+- Optional: `phone-wake boot on` starts listening at power-on. It needs the
+  [Termux:Boot](https://github.com/termux/termux-boot) app, opened once.
+
+## What each script does and changes
+
+| Command | What it does | What it changes |
+|---|---|---|
+| `setup.sh` | Runs everything below in order, with a wake lock during setup | Termux packages, `~/.phone-kit/`, `$PREFIX/share/phone-agent-kit/`, three commands in `$PREFIX/bin` |
+| `phone-wake setup` | Installs `python`, `python-pip`, `pulseaudio`, `termux-api`, `bzip2`; installs the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) speech engine from hash-pinned wheels; downloads a 3.3M-parameter keyword model (checksum checked); asks for the microphone once | Termux packages, Python site-packages, `~/.phone-kit/wake/` |
+| `phone-wake start` | Records the mic with PulseAudio, spots the phrase on the phone's CPU, opens Claude Duet on a hit (5 s cooldown, short vibration) | Holds a wake lock while listening. Android shows the microphone dot |
+| `phone-rc` | Starts `claude remote-control --name Phone --spawn same-dir` in `/root/phone`, with ask-first permissions | Wake lock while running |
+| `phone-device-check` | Read-only report; writes JSON and text to `~/.phone-kit/reports/` and copies the JSON into the sandbox for Claude | Report files only |
+| Ubuntu steps | `proot-distro install ubuntu`, then `curl`, `git` and Claude Code from Anthropic's installer (`https://claude.ai/install.sh`), version 2.1.321 or later | Ubuntu under `$PREFIX/var/lib/proot-distro/` |
+| Sandbox | `/root/phone` in Ubuntu: a git repo with `CLAUDE.md` rules (stay in the folder, ask before installs or deletes, never send messages, commit after each task) | That folder |
+
+Your sign-in is never read, stored or printed by these scripts. You sign in yourself.
+
+**Permissions.** Claude Code threads on your own computer run in auto mode unless told
+otherwise. `phone-rc` passes `templates/rc-settings.json`
+(`"disableAutoMode": "disable"`, default mode "default"), so Claude asks before it
+edits files or runs commands. Remove `--settings` from `bin/phone-rc` only if you
+want auto mode.
+
+## Undo
+
+```bash
+bash $PREFIX/share/phone-agent-kit/uninstall.sh            # asks first
+bash $PREFIX/share/phone-agent-kit/uninstall.sh --dry-run  # shows what it would remove
+```
+
+It stops the wake word and deletes its model and settings, backs up the sandbox to
+`~/phone-sandbox-<time>.tar.gz`, removes the three commands and the kit copy, removes
+Ubuntu only if setup installed it (`--keep-ubuntu` keeps it), and deletes `~/.phone-kit`
+(`--keep-logs` keeps it). It leaves the Termux packages and the speech engine and prints
+the commands to remove them. Remove only the wake word with `phone-wake remove`.
+
+## The wake word
+
+- **Engine:** sherpa-onnx keyword spotting with the
+  [GigaSpeech 3.3M zipformer model](https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models)
+  (Apache-2.0). It runs fully offline; audio never leaves the phone.
+- **Any phrase:** the model is open vocabulary, so `phone-wake phrase` takes any English
+  words. The kit spells the phrase into the model's word pieces itself (a small
+  SentencePiece reader in `wake/listen.py`), which matched the official library on 20 of
+  20 test phrases.
+- **Tuning:** in `~/.phone-kit/wake/config`, raise `THRESHOLD` (default 0.2) if it wakes
+  by mistake, lower it if it misses you. `phone-wake test my.wav` checks a 16 kHz mono
+  recording.
+- **Battery:** not measured yet. The model is small: it ran about 30 times faster than
+  real time on one laptop CPU core (a phone core is slower), but continuous listening keeps the CPU and mic awake.
+  Measure with `phone-device-check` before and after an hour.
+
+### The honest limit
+
+Claude Duet has no public link or Android intent that starts a voice call directly, and
+neither does the regular Claude app (its assistant intents open text chat). So a wake
+opens Claude Duet and you tap voice once.
+
+Hands-free option, untested: if Claude Duet can be set as the default digital assistant,
+set `OPEN_MODE=assist` in `~/.phone-kit/wake/config`. A wake then presses the assistant
+key through [Shizuku](https://shizuku.rikka.app/)'s `rish`, which is how the regular
+Claude app starts voice mode. If a direct link appears later, only `open_duet` in
+`bin/phone-wake` needs to change.
+
+If the app can't be found, run `phone-wake app` to see what was detected, and
+`phone-wake app <package>` to set it.
+
+## What was tested
+
+On a Linux machine, not on a phone:
+
+- `tests/run-tests.sh`: 56 checks with a fake Termux, fake sysfs and procfs, a fake
+  proot-distro (both its new and old folder layouts), fake apt and installer, and fake
+  `am`, `pm`, PulseAudio and microphone. It covers dry runs changing nothing, a full
+  install, re-runs being idempotent, `phone-rc` arguments, the device report's numbers,
+  the wake word end to end (a recording of "light up" in, `am start` for Claude Duet
+  out), and uninstall.
+- The real speech engine and model, on the x86 build of the same sherpa-onnx version:
+  synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
+  default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
+  "Hey Claudia" did.
+- `shellcheck` on every script, with no warnings.
+
+Not tested: anything on Android. That includes whether Termux's pip accepts the Android
+wheels (the kit falls back to unpacking the same hash-checked wheels), microphone access
+through PulseAudio, opening Claude Duet from the background, battery drain, and Claude
+Code under proot on this phone.
+
+## Sources
+
+- Claude Code Remote Control: <https://code.claude.com/docs/en/remote-control>
+- proot-distro: <https://github.com/termux/proot-distro>
+- Claude Code on Android, community notes and a native alternative:
+  <https://github.com/ferrumclaudepilgrim/claude-code-android>
+- sherpa-onnx Android wheels for Termux: <https://pypi.org/project/sherpa-onnx/#files>
+  and <https://github.com/k2-fsa/sherpa-onnx/pull/3922>
+- Termux:API: <https://github.com/termux/termux-api>
+
+## License
+
+MIT. The wake model is Apache-2.0 and is downloaded, not included.
