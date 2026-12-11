@@ -108,6 +108,7 @@ esac
     "cloudflared": """#!/bin/bash
 echo "cloudflared $*" >> "$CALLS"
 echo "INF |  https://quiet-fox-bright.trycloudflare.com  |" >&2
+[ -n "$FAKE_NO_REGISTER" ] || echo "INF Registered tunnel connection connIndex=0 location=mrs01 protocol=quic" >&2
 exec sleep 300
 """,
 }
@@ -595,6 +596,24 @@ class Tunnel(Base):
         self.assertIn("cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765", calls())
         self.assertTrue(tunnel.stop())
         self.assertIsNone(tunnel.running())
+
+    def test_address_only_once_cloudflare_routes_to_it(self) -> None:
+        with mock.patch.dict(os.environ, FAKE_NO_REGISTER="1"), self.assertRaises(system.PhoneError):
+            tunnel.start("quick", wait=2)
+        self.assertIsNone(tunnel.running())
+
+    def test_check_hides_address_and_code(self) -> None:
+        tunnel.start("quick", wait=10)
+        try:
+            buf = io.StringIO()
+            with mock.patch.object(bridge_main, "_probe", return_value="200"), redirect_stdout(buf):
+                bridge_main._check_connector()
+            out = buf.getvalue()
+            self.assertIn("1 connection(s) to Cloudflare", out)
+            self.assertIn("public address: 200 / 200", out)
+            self.assertNotIn("trycloudflare", out)
+        finally:
+            tunnel.stop()
 
     def test_named_tunnel_needs_its_address(self) -> None:
         from phonekit.system import PhoneError

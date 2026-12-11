@@ -40,6 +40,17 @@ Claude Duet (any plan; the Free plan allows one custom connector):
 The auth method can't be changed after adding. To start over, remove the connector and add
 it again.
 
+### If adding it fails
+
+Run `phone-bridge check`. It tests each hop and prints status codes only, never the address
+or the pairing code, so you can share its output:
+
+- **On this phone** should be 200 / 401. Anything else: `phone-bridge stop`, then `phone-bridge start --mcp`.
+- **Tunnel** should have 1 or more connections to Cloudflare.
+- **Public address** should be 200 / 401. A 530 means the tunnel isn't live yet; a 502 means it can't
+  reach the bridge. If it's 200 / 401 here but Claude still fails, the connector has an older address:
+  remove it and add it again with the address `phone-bridge status` shows.
+
 ## 3. Keep the address
 
 A **quick tunnel** needs no account, but its address changes every time the bridge starts,

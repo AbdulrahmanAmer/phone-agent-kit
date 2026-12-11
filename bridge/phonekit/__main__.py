@@ -18,6 +18,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from contextlib import suppress
 from pathlib import Path
 
@@ -190,8 +192,38 @@ def cmd_check(_: argparse.Namespace) -> int:
     except system.PhoneError as e:
         adb = str(e)
     print(f"adb to this phone: {adb}")
+    if settings()["server"]["mcp"] or tunnel.running() or _pid():
+        _check_connector()
     print("Everything else is in place." if not missing else "")
     return 0
+
+
+def _probe(url: str, method: str = "GET") -> str:
+    """The HTTP status an address answers with, without following redirects."""
+    req = urllib.request.Request(url, method=method, data=b"{}" if method == "POST" else None,
+                                 headers={"Content-Type": "application/json", "User-Agent": "phone-bridge-check"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return str(r.status)
+    except urllib.error.HTTPError as e:
+        return str(e.code)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return f"no answer ({getattr(e, 'reason', e)})"
+
+
+def _check_connector() -> None:
+    """Checks each hop of the connector, printing status codes only, never the address or a code."""
+    meta = "/.well-known/oauth-protected-resource"
+    local = f"http://127.0.0.1:{settings()['server']['port']}"
+    print(f"connector, on this phone:  {_probe(local + meta)} / {_probe(local + '/mcp', 'POST')}"
+          "   (want 200 / 401; otherwise restart with: phone-bridge start --mcp)")
+    if not tunnel.running():
+        print("connector, tunnel:         down")
+        return
+    print(f"connector, tunnel:         running, {tunnel.connections()} connection(s) to Cloudflare   (want 1 or more)")
+    public = base_url()
+    print(f"connector, public address: {_probe(public + meta)} / {_probe(public + '/mcp', 'POST')}"
+          "   (want 200 / 401; 530 or 1033 = tunnel not live yet, 502 = tunnel can't reach the bridge)")
 
 
 def cmd_pair(_: argparse.Namespace) -> int:

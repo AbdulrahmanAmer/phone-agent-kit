@@ -18,6 +18,7 @@ from .system import PhoneError, has
 
 PID, URL_FILE, LOG = BRIDGE / "tunnel.pid", BRIDGE / "public_url", BRIDGE / "tunnel.log"
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+REGISTERED = "Registered tunnel connection"  # cloudflared logs this once Cloudflare can route to it
 
 
 def running() -> int | None:
@@ -51,16 +52,26 @@ def start(mode: str, wait: float = 30) -> str:
     PID.write_text(str(proc.pid))
     if mode == "named":
         return cfg["public_url"].rstrip("/")
+    # The address shows up before Cloudflare can route to it; until then it answers with an error.
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        if m := QUICK_URL.search(LOG.read_text(errors="replace")):
+        text = LOG.read_text(errors="replace")
+        if (m := QUICK_URL.search(text)) and REGISTERED in text:
             URL_FILE.write_text(m[0])
             return m[0]
         if proc.poll() is not None:
             break
         time.sleep(0.5)
     stop()
-    raise PhoneError(f"The tunnel didn't start. See {LOG}")
+    raise PhoneError(f"The tunnel didn't connect to Cloudflare. See {LOG}")
+
+
+def connections() -> int:
+    """How many tunnel connections Cloudflare has registered since the tunnel started."""
+    try:
+        return LOG.read_text(errors="replace").count(REGISTERED)
+    except OSError:
+        return 0
 
 
 def stop() -> bool:
