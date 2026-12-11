@@ -9,7 +9,8 @@ cloudflared over errors. Once a minute it:
   - checks the public address (which also keeps it in use) and tells the owner when it stays dead
     and when it's back; a named tunnel whose address fails twice in a row is restarted,
   - notes when rounds a minute apart came minutes apart: the phone froze Termux in the background,
-    which cuts every connection, and only phone settings can stop that.
+    which cuts every connection, and only phone settings can stop that,
+  - on XOS phones, turns XOS's freezer off again if it came back on and the owner chose it off.
 Notices show on the lock screen, so they never hold the address or a code.
 """
 
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import system, tunnel
+from . import system, tunnel, xos
 from .config import settings
 from .server import base_url
 
@@ -82,6 +83,8 @@ class Watch:
             self.start_daemon()
             did.append("bridge restarted")
         cfg = settings()
+        if cfg["server"]["xos_freezer"] == "off" and (fixed := xos.keep_off()):
+            did.append(fixed)
         mode = cfg["server"]["tunnel"]
         if not self.mcp or mode == "none":
             return ", ".join(did) or "ok"

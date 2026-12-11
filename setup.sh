@@ -26,7 +26,8 @@ APT_KEEP_CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-con
 KIT_FILES=(lib/common.sh bin/phone-rc bin/phone-wake bin/phone-bridge wake/listen.py wake/requirements.txt
            device-check.sh setup.sh uninstall.sh
            templates/CLAUDE.md templates/.gitignore templates/rc-settings.json templates/bridge-config.toml
-           bridge/phone bridge/pyproject.toml "$KIT_DIR"/bridge/phonekit/*.py)
+           bridge/phone bridge/pyproject.toml "$KIT_DIR"/bridge/phonekit/*.py
+           bridge/android/UsfHiber.java bridge/android/usf-hiber.dex bridge/android/build.sh)
 KIT_FILES=("${KIT_FILES[@]#"$KIT_DIR/"}")
 
 usage() {

@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -93,7 +93,33 @@ def front() -> str:
     return read("front")
 
 
+# XOS's Usf. Files: usf (its version; none = not an XOS phone), hiber (on|off), usf_refuses,
+# cgroup_freeze, pushed_dex (the helper as pushed to the shell user's folder).
+def xos(cmd: str) -> int | None:
+    import hashlib
+    if "dumpsys package com.transsion.usf" in cmd:
+        if has("usf"):
+            print("    versionName=" + read("usf"))
+    elif "-hiber is_enabled_hiber" in cmd:
+        if has("usf"):
+            print("is_enabled_hiber: result=" + str(read("hiber", "on") == "on").lower())
+    elif "cgroup.freeze" in cmd:
+        has("cgroup_freeze") and print(read("cgroup_freeze"))
+    elif "sha256sum" in cmd and has("pushed_dex"):
+        print(hashlib.sha256(open(T + "/pushed_dex", "rb").read()).hexdigest() + "  /data/local/tmp/x")
+    elif "app_process" in cmd:
+        if has("usf_refuses"):
+            print("java.lang.SecurityException: Binder invocation to an incorrect interface"); return 1
+        state = cmd.split()[-1].strip("'")
+        open(T + "/hiber", "w").write(state); print("hiber " + state)
+    else:
+        return None
+    return 0
+
+
 def shell(cmd: str) -> int:
+    if (code := xos(cmd)) is not None:
+        return code
     if cmd.startswith("sleep"):
         time.sleep(float(cmd.split()[1]))
     if "deviceidle" in cmd:  # doctor: wake locks held by Termux, then whether it's exempt from battery limits
@@ -131,6 +157,8 @@ if a == ["shell", "-T"]:  # the persistent shell (no terminal)
         code = shell(m[1])
         print(m[2] + str(code), flush=True)
     sys.exit()
+if a[:1] == ["push"]:
+    import shutil; shutil.copy(a[1], T + "/pushed_dex"); print("1 file pushed"); sys.exit()
 cmd = " ".join(a[1:])
 if a[:1] == ["exec-out"] and "screencap" in cmd:
     sys.stdout.buffer.write(b"" if has("screencap_empty") else {PNG!r})
@@ -266,6 +294,7 @@ from phonekit import (
     terminal,
     tunnel,
     watch,
+    xos,
 )
 from phonekit.__main__ import main as cli
 
@@ -1346,6 +1375,98 @@ class AdbDiscovery(Base):
         with self.assertRaises(system.PhoneError) as e:
             system.Adb.serial()
         self.assertIn("phone-bridge adb-connect PORT", str(e.exception))
+
+class XosFreezer(Base):
+    """XOS's Usf freezer stops Termux 5 s after it leaves the screen. The kit turns it off, only on XOS."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for f in ("usf", "hiber", "usf_refuses", "cgroup_freeze", "pushed_dex"):
+            (T / f).unlink(missing_ok=True)
+        (T / "usf").write_text("35.1.0.103")
+        self.boot = mock.patch.object(bridge_main, "BOOT_FILE", T / "boot/phone-bridge")
+        self.boot.start()
+        self.addCleanup(self.boot.stop)
+
+    def run_cli(self, *argv: str) -> tuple[int, str]:
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+            return cli(list(argv)), out.getvalue()
+
+    def test_off_turns_it_off_reads_it_back_and_the_watchdog_keeps_it_off(self) -> None:
+        rc, out = self.run_cli("xos-freezer", "off")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("XOS freezer:     off", out)
+        self.assertIn("phone-bridge boot on", out)  # so the watchdog also runs after a restart
+        self.assertEqual(config.settings()["server"]["xos_freezer"], "off")
+        self.assertEqual(hashlib.sha256((T / "pushed_dex").read_bytes()).hexdigest(), xos.HELPER_SHA256)
+        (T / "hiber").write_text("on")  # XOS turned it back on
+        w = watch.Watch(daemon_alive=lambda: True, start_daemon=lambda: None, mcp=False)
+        self.assertIn("turned it off again", w.tick())
+        self.assertEqual((T / "hiber").read_text(), "off")
+        self.assertEqual(w.tick(), "ok")
+
+    def test_the_helper_is_pushed_only_once_and_only_when_it_matches_its_source(self) -> None:
+        self.run_cli("xos-freezer", "off")
+        LOG.write_text("")
+        self.run_cli("xos-freezer", "off")
+        self.assertNotIn(" push ", calls())
+        with mock.patch.object(xos, "HELPER_SHA256", "0" * 64):
+            rc, out = self.run_cli("xos-freezer", "on")
+        self.assertEqual(rc, 1)
+        self.assertIn("doesn't match its checksum", out)
+        self.assertEqual((T / "hiber").read_text(), "off")
+
+    def test_the_committed_helper_matches_its_checksum(self) -> None:
+        self.assertEqual(hashlib.sha256(xos.HELPER.read_bytes()).hexdigest(), xos.HELPER_SHA256)
+        self.assertEqual(xos.HELPER.read_bytes()[:4], b"dex\n")
+
+    def test_nothing_happens_on_a_phone_without_xos(self) -> None:
+        (T / "usf").unlink()
+        rc, out = self.run_cli("xos-freezer", "off")
+        self.assertEqual(rc, 1)
+        self.assertIn("isn't an XOS phone", out)
+        self.assertNotIn("app_process", calls())
+        self.assertEqual(config.settings()["server"]["xos_freezer"], "")
+
+    def test_an_unchecked_usf_version_needs_any_version(self) -> None:
+        (T / "usf").write_text("36.0.0.1")
+        rc, out = self.run_cli("xos-freezer", "off")
+        self.assertEqual((rc, "app_process" in calls()), (1, False))
+        self.assertIn("--any-version", out)
+        rc, out = self.run_cli("xos-freezer", "off", "--any-version")
+        self.assertEqual(rc, 0, out)
+
+    def test_a_refused_call_is_reported_and_the_choice_isnt_saved(self) -> None:
+        (T / "usf_refuses").touch()
+        rc, out = self.run_cli("xos-freezer", "off")
+        self.assertEqual(rc, 1)
+        self.assertIn("incorrect interface", out)
+        self.assertEqual(config.settings()["server"]["xos_freezer"], "")
+
+    def test_on_and_status(self) -> None:
+        self.run_cli("xos-freezer", "off")
+        rc, out = self.run_cli("xos-freezer", "on")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("XOS freezer:     on", out)
+        self.assertEqual(config.settings()["server"]["xos_freezer"], "")
+        (T / "cgroup_freeze").write_text("1")
+        self.assertIn("Termux frozen:   yes", self.run_cli("xos-freezer", "status")[1])
+
+    def test_doctor_names_the_freezer_and_the_fix(self) -> None:
+        for state, want in (("on", "FAIL  xos freezer"), ("off", "PASS  xos freezer")):
+            (T / "hiber").write_text(state)
+            out = self.run_cli("doctor")[1]
+            self.assertIn(want, out)
+        (T / "cgroup_freeze").write_text("1")
+        self.assertIn("frozen Termux's apps right now", self.run_cli("doctor")[1])
+        (T / "usf").unlink()
+        self.assertIn("not an XOS phone", self.run_cli("doctor")[1])
+
+    def test_the_watchdog_leaves_it_alone_unless_the_owner_chose_off(self) -> None:
+        w = watch.Watch(daemon_alive=lambda: True, start_daemon=lambda: None, mcp=False)
+        self.assertEqual(w.tick(), "ok")
+        self.assertNotIn("is_enabled_hiber", calls())
+
 
 if __name__ == "__main__":
     unittest.main()

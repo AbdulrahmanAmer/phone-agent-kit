@@ -15,8 +15,8 @@ Turn an Android phone into a Claude Code computer with no PC. You get two things
    See [docs/BRIDGE.md](docs/BRIDGE.md) and [docs/CONNECTOR.md](docs/CONNECTOR.md).
 
 Written for a MediaTek Dimensity 8350 phone, but it should work
-on any 64-bit ARM phone on Android 10 or later. **Nothing here has been run on a real
-phone yet.** See [What was tested](#what-was-tested).
+on any 64-bit ARM phone on Android 10 or later. **Tested on one real phone so far:** an
+Infinix GT 30 Pro (XOS, Android 15). See [What was tested](#what-was-tested).
 
 ## Install
 
@@ -92,6 +92,10 @@ Android stops background apps. Do these once:
 - Settings → Apps → Termux → Battery → **Unrestricted**. Do the same for Termux:API.
 - For the wake word to open an app while Termux is in the background:
   Settings → Apps → Termux → **Display over other apps** → allow.
+- **Infinix, Tecno, itel (XOS):** XOS freezes Termux 5 s after it leaves the screen, whatever
+  the battery settings say, and Claude gets Bad Gateway. Turn that off with
+  `phone-bridge xos-freezer off` (needs Wireless debugging). See
+  [docs/CONNECTOR.md](docs/CONNECTOR.md#infinix-tecno-and-itel-xos-turn-off-xoss-freezer).
 - Optional: `phone-wake boot on` starts listening at power-on. It needs the
   [Termux:Boot](https://github.com/termux/termux-boot) app, opened once.
 
@@ -162,7 +166,15 @@ If the app can't be found, run `phone-wake app` to see what was detected, and
 
 ## What was tested
 
-On a Linux machine, not on a phone:
+On a real phone, an Infinix GT 30 Pro (XOS, Android 15), in December 2026: setup, the bridge and its
+watchdog, adb to the phone itself, Claude Code signed in inside Ubuntu, the connector from claude.ai
+through a named tunnel, opening apps, a YouTube search and subscribe end to end through the connector,
+and `phone-bridge doctor`. Found there and fixed:
+
+- **XOS's freezer** stopped Termux in the background (Bad Gateway). It was turned off by hand with
+  the same call `phone-bridge xos-freezer off` makes; the command itself hasn't run on the phone yet.
+
+On a Linux machine:
 
 - `tests/run-tests.sh`: 64 checks with a fake Termux, fake sysfs and procfs, a fake
   proot-distro (both its new and old folder layouts), fake apt and installer, and fake
@@ -174,7 +186,7 @@ On a Linux machine, not on a phone:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 85 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 94 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
@@ -185,19 +197,18 @@ On a Linux machine, not on a phone:
   is reported once and a quick tunnel is never stopped over it, a named tunnel cut off from
   Cloudflare, a named tunnel whose address stays dead or a dead cloudflared it started itself is
   restarted, a round that comes minutes late is logged as the phone pausing Termux and fails
-  `doctor`), boot start, the named tunnel
+  `doctor`), XOS's freezer (turned off and read back, kept off by the watchdog, only on XOS, an
+  unchecked Usf version, a refused call, the helper checked against its source), boot start, the named tunnel
   touching only its own hostname, its dashboard token kept owner-only and never shown,
   the `phone` client end to end, a planted link in the sandbox, the full connector sign-in
   (registration, pairing code, PKCE, refresh rotation, lockout, rate limit, kill switch)
   and MCP itself.
 - `shellcheck` on every script and `ruff` on the Python, with no warnings.
 
-Not tested: anything on Android. That includes whether Termux's pip accepts the Android
-wheels (the kit falls back to unpacking the same hash-checked wheels), microphone access
-through PulseAudio, opening Claude Duet from the background, battery drain, Claude
-Code under proot on this phone, whether Claude Code runs under `--isolated`, adb to the
-phone itself and finding its port by mDNS, the notification buttons, and the connector
-against claude.ai through a real tunnel.
+Not tested on a phone yet: the wake word (whether Termux's pip accepts the Android wheels,
+microphone access through PulseAudio, opening Claude Duet from the background), battery
+drain, whether Claude Code runs under `--isolated`, finding adb's port by mDNS, the
+notification buttons, a restart with XOS's freezer kept off, and long screen-off periods.
 
 ## Sources
 

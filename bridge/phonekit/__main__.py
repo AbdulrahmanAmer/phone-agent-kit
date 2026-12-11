@@ -12,6 +12,7 @@
   call ACTION [values]                        run an action yourself, as the owner
   adb-pair PORT CODE                          pair adb with this phone once (wireless debugging)
   adb-connect PORT                            connect by hand, if the port isn't found by itself
+  xos-freezer off|on|status                   Infinix, Tecno, itel: stop XOS freezing Termux (needs adb)
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-from . import actions, approvals, audit, core, jobs, oauth, sandboxfs, spool, system, terminal, tunnel, watch
+from . import actions, approvals, audit, core, jobs, oauth, sandboxfs, spool, system, terminal, tunnel, watch, xos
 from .config import ASK_OFF, BRIDGE, CONFIG_FILE, KINDS, PREFIX, SANDBOX, level, private_dir, set_server, settings
 from .server import base_url, make_server
 
@@ -309,6 +310,26 @@ def cmd_check(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_xos_freezer(a: argparse.Namespace) -> int:
+    """XOS's own freezer stops Termux 5 s after it leaves the screen, and the tunnel with it. See xos.py."""
+    if a.state != "status":
+        xos.set_freezer(a.state == "on", any_version=a.any_version)
+        set_server(xos_freezer="" if a.state == "on" else "off")
+        audit.record("owner", "xos-freezer", {"state": a.state}, "ok")
+    if not (version := xos.usf_version()):
+        print("This isn't an XOS phone (no Usf), so there's no XOS freezer.")
+        return 0
+    on, frozen = xos.freezer_on(), xos.termux_frozen()
+    print(f"XOS freezer:     {'on' if on else 'off' if on is False else 'unknown'}  (Usf {version})")
+    print(f"Termux frozen:   {'yes' if frozen else 'no' if frozen is False else 'unknown'}")
+    print(f"Kept off:        {'yes, by the watchdog' if settings()['server']['xos_freezer'] == 'off' else 'no'}")
+    if a.state == "off" and not BOOT_FILE.exists():
+        print("XOS may turn it back on after a restart. So the watchdog runs then too: phone-bridge boot on")
+    elif a.state == "on":
+        print("On again: XOS will freeze Termux about 5 s after it leaves the screen, and Claude loses the phone.")
+    return 0
+
+
 # ---------- doctor: each live path once, on the real phone ----------
 def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
     def adb() -> str:
@@ -366,6 +387,18 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
                                     "Claude off. Phone settings to change: docs/CONNECTOR.md, Keep Termux running")
         return f"wake lock {'held' if held else 'not held (the bridge takes it)'}, battery: unrestricted, never paused"
 
+    def freezer() -> str:
+        if not system.Adb.connected():
+            return "not checked without adb (see the adb line)"
+        if not (version := xos.usf_version()):
+            return "not an XOS phone"
+        if xos.termux_frozen():
+            raise system.PhoneError("XOS has frozen Termux's apps right now. Run: phone-bridge xos-freezer off")
+        if xos.freezer_on() is not False:
+            raise system.PhoneError("on: XOS freezes Termux 5 s after it leaves the screen and Claude gets Bad "
+                                    "Gateway. Run: phone-bridge xos-freezer off")
+        return f"off (Usf {version})"
+
     def bridge() -> str:
         if not _pid():
             raise system.PhoneError("stopped. Start it with: phone-bridge start --mcp")
@@ -395,7 +428,7 @@ def _doctor_checks() -> list[tuple[str, Callable[[], str]]]:
 
     return [("bridge", bridge), ("cloudflare", edge), ("public address", public), ("adb", adb), ("adb shell", shell),
             ("screen", screen), ("screenshot", screenshot), ("keys", keys), ("screen reading", reading),
-            ("tmux terminal", tmux), ("termux-api", termux_api), ("stays awake", awake)]
+            ("tmux terminal", tmux), ("termux-api", termux_api), ("xos freezer", freezer), ("stays awake", awake)]
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -585,6 +618,10 @@ def main(argv: list[str] | None = None) -> int:
     ac = sub.add_parser("adb-connect", help="connect adb by hand, with the port under IP address & Port")
     ac.add_argument("port", type=int)
     ac.set_defaults(fn=cmd_adb_connect)
+    xf = sub.add_parser("xos-freezer", help="Infinix, Tecno, itel: XOS's freezer stops Termux in the background")
+    xf.add_argument("state", choices=("off", "on", "status"))
+    xf.add_argument("--any-version", action="store_true", help="try on a Usf version the kit wasn't checked on")
+    xf.set_defaults(fn=cmd_xos_freezer)
     sv = sub.add_parser("serve")  # internal: the daemon
     sv.add_argument("--mcp", action="store_true")
     sv.set_defaults(fn=lambda a: serve(a.mcp))

@@ -172,6 +172,18 @@ class Adb:
         raise AssertionError("unreachable")
 
     @classmethod
+    def push(cls, local: Path, remote: str, timeout: float = 60) -> None:
+        run("adb", "-s", cls.serial(), "push", str(local), remote, timeout=timeout)
+
+    @classmethod
+    def connected(cls) -> bool:
+        """Whether adb is connected now, without searching for the port (cheap enough for every minute)."""
+        try:
+            return bool(cls._serial and cls._serial in cls._devices())
+        except PhoneError:
+            return False
+
+    @classmethod
     def exec_out(cls, *args: str, timeout: float = 30) -> bytes:
         return run("adb", "-s", cls.serial(), "exec-out", shlex.join(args), timeout=timeout, binary=True)
 

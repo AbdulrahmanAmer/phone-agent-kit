@@ -130,7 +130,7 @@ phone-bridge boot on | off       start the bridge when the phone starts (Termux:
 phone-bridge named HOST [--token] | off   fixed address on your own Cloudflare domain
                                  (--token: tunnel made in the dashboard), or back to quick
 phone-bridge doctor              try each live path once (adb, screen, keys, tmux, Termux:API,
-                                 wake lock) and print PASS or FAIL with its time
+                                 XOS freezer, wake lock) and print PASS or FAIL with its time
 phone-bridge kill                kill switch: tunnel, bridge and terminals off,
                                  every connected app signed out, waiting requests denied
 phone-bridge status | check | policy | log [N] | pending
@@ -141,4 +141,7 @@ phone-bridge token new | off     fixed token for apps that send a header
 phone-bridge call ACTION ...     run an action yourself
 phone-bridge adb-pair PORT CODE  pair adb with this phone once
 phone-bridge adb-connect PORT    connect by hand, with the port under IP address & Port
+phone-bridge xos-freezer off | on | status [--any-version]
+                                 Infinix, Tecno, itel: stop XOS freezing Termux in the
+                                 background (see docs/CONNECTOR.md); needs adb
 ```

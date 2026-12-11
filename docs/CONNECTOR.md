@@ -50,6 +50,9 @@ or the pairing code, so you can share its output:
 - **Public address** should be 200 / 401. A 530 means the tunnel isn't live yet; a 502 means it can't
   reach the bridge. If it's 200 / 401 here but Claude still fails, the connector has an older address:
   remove it and add it again with the address `phone-bridge status` shows.
+- **Works while Termux is open, Bad Gateway once you switch apps:** the phone freezes Termux in the
+  background. See [Keep Termux running](#4-keep-termux-running); on Infinix, Tecno and itel, the cause
+  is XOS's freezer.
 
 ## 3. Keep the address
 
@@ -158,6 +161,53 @@ and [Don't kill my app: Tecno](https://dontkillmyapp.com/tecno):
   Permissions → **Allow Background Launch** and **Allow Run in Background**.
 - Battery settings: turn off **Screen off sleep**, **Screen off push block**, **Sleep Mode
   Optimization** and **Power Boost** (Power Marathon).
+
+### Infinix, Tecno and itel (XOS): turn off XOS's freezer
+
+**Symptom:** Claude gets `Bad Gateway` (502, then 530) whenever another app is in front, even with
+every setting above. `tunnel.log` shows all four Cloudflare links closing at the same second, and the
+watchdog logs `the phone paused Termux`.
+
+**Cause:** XOS has its own freezer, Usf "hiber" (package `com.transsion.usf`). About 5 s after Termux
+leaves the screen, it freezes Termux's whole app group (its UID cgroup's `cgroup.freeze` reads `1`), so
+the bridge, the watchdog and cloudflared all stop at once. Android itself still reports Termux as
+running, which is why Unrestricted battery and the settings above don't help. Usf's allow list can't
+hold Termux either: Termux shares its UID with Termux:API and Termux:Boot, and Usf's per-app list
+fails on shared UIDs.
+
+**Fix:** turn XOS's freezer off. Usf has no setting for it, but its own interface has a switch, which a
+small helper (`bridge/android/UsfHiber.java`, built into `usf-hiber.dex`) calls as Android's shell
+user through the bridge's adb link. Wireless debugging must be on.
+
+```
+phone-bridge xos-freezer off && phone-bridge boot on && phone-bridge doctor
+```
+
+It worked if doctor shows `PASS  xos freezer  off`. The **stays awake** check keeps failing until 24 hours
+after the last freeze, because it counts the pauses the watchdog logged before the fix.
+
+- **Check:** `phone-bridge xos-freezer status` shows the freezer, whether Termux is frozen right now,
+  and whether the watchdog keeps it off.
+- **Keeping it off:** Usf remembers the choice. If XOS turns it back on (after an update or a restart),
+  the watchdog turns it off again within a minute or two of adb being connected. `phone-bridge boot on`
+  makes the watchdog run after a restart too.
+- **Undo:** `phone-bridge xos-freezer on`. The watchdog then leaves it alone.
+- **Battery cost:** XOS no longer freezes any idle background app, not only Termux. Android's own
+  Doze and standby limits still apply.
+- **Only on XOS:** the command does nothing on a phone without Usf. It was checked on Usf 35.1.0.103
+  (Infinix GT 30 Pro, X6873-16.3.0.160SP02). On another Usf version it asks for `--any-version`; Usf
+  refuses the call if its interface changed, and the kit reads the result back either way.
+- **Limits, not tested yet:** a restart (the watchdog needs adb back after a restart, which on most
+  phones means turning Wireless debugging on again), and long screen-off periods.
+- **Rebuilding the helper:** `bridge/android/build.sh` builds the same file, byte for byte, with a JDK
+  and AOSP's dx 16.0.1 from Maven Central. The kit checks the file's SHA-256 before it copies it to the
+  phone's `/data/local/tmp/phone-kit` (readable by the shell user only).
+
+If you fixed this by hand before (a `~/.termux/boot/00-xos-keep-awake` script and
+`/data/local/tmp/usfmode.dex`), you can remove both: `rm ~/.termux/boot/00-xos-keep-awake`, and
+`adb shell rm /data/local/tmp/usfmode.dex`. The watchdog does the same job now.
+
+### Android's cached apps freezer
 
 Android's own freezer for cached apps
 ([Android docs: cached apps freezer](https://source.android.com/docs/core/perf/cached-apps-freezer))
