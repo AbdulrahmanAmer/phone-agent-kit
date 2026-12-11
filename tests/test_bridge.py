@@ -1386,7 +1386,7 @@ class XosFreezer(Base):
         super().setUp()
         for f in ("usf", "hiber", "usf_refuses", "cgroup_freeze", "pushed_dex"):
             (T / f).unlink(missing_ok=True)
-        (T / "usf").write_text("35.1.0.103")
+        (T / "usf").write_text("26.08.05.001")
         self.boot = mock.patch.object(bridge_main, "BOOT_FILE", T / "boot/phone-bridge")
         self.boot.start()
         self.addCleanup(self.boot.stop)

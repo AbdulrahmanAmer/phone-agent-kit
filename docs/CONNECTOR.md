@@ -194,7 +194,7 @@ after the last freeze, because it counts the pauses the watchdog logged before t
 - **Undo:** `phone-bridge xos-freezer on`. The watchdog then leaves it alone.
 - **Battery cost:** XOS no longer freezes any idle background app, not only Termux. Android's own
   Doze and standby limits still apply.
-- **Only on XOS:** the command does nothing on a phone without Usf. It was checked on Usf 35.1.0.103
+- **Only on XOS:** the command does nothing on a phone without Usf. It was checked on Usf 26.08.05.001
   (Infinix GT 30 Pro, X6873-16.3.0.160SP02). On another Usf version it asks for `--any-version`; Usf
   refuses the call if its interface changed, and the kit reads the result back either way.
 - **Limits, not tested yet:** a restart (the watchdog needs adb back after a restart, which on most

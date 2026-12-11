@@ -172,7 +172,8 @@ through a named tunnel, opening apps, a YouTube search and subscribe end to end 
 and `phone-bridge doctor`. Found there and fixed:
 
 - **XOS's freezer** stopped Termux in the background (Bad Gateway). It was turned off by hand with
-  the same call `phone-bridge xos-freezer off` makes; the command itself hasn't run on the phone yet.
+  the same call `phone-bridge xos-freezer off` makes. `xos-freezer status` and doctor's check have run on
+  the phone; `xos-freezer off` itself hasn't yet.
 - **A notification over the app** took a tap meant for YouTube's search button and opened another
   app, which then got the typing. Taps now refuse a point that a notification covers, and taps and
   typing take `expect_package`. Read from Android's window list in tests only; not yet run on the phone.

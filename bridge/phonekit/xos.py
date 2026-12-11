@@ -19,7 +19,7 @@ from pathlib import Path
 from .system import Adb, PhoneError
 
 USF = "com.transsion.usf"
-TESTED = ("35.1.0.103",)  # Usf versions whose binder interface the helper was checked against
+TESTED = ("26.08.05.001",)  # Usf versionName values whose binder interface the helper was checked against
 DEVICE_DIR = "/data/local/tmp/phone-kit"  # only the shell user can read it
 HELPER = Path(__file__).parent.parent / "android" / "usf-hiber.dex"
 HELPER_SHA256 = "e85ceeaaa94532aece7ef7ae95cda32c42aa551026de1e537392590ba54c545c"  # bridge/android/build.sh

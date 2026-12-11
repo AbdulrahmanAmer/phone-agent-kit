@@ -4,7 +4,7 @@ import java.lang.reflect.Method;
  * Turns XOS's Usf "hiber" freezer on or off through Usf's own binder interface.
  *
  * <p>Run as Android's shell user: {@code CLASSPATH=usf-hiber.dex app_process /system/bin UsfHiber on|off}.
- * Transaction 1 of ITranUsfAbility is enableHiber(boolean); checked on Usf 35.1.0.103. The interface
+ * Transaction 1 of ITranUsfAbility is enableHiber(boolean); checked on Usf 26.08.05.001. The interface
  * token makes Usf refuse the call if the interface ever changes. Reflection only, so it builds against
  * the plain JDK without android.jar.
  */
