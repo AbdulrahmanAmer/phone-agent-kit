@@ -95,7 +95,7 @@ hostname already has a record.
 There are two ways to set it up. Both use HTTP/2, the watchdog and boot start the same way.
 Because the address stays the same, the watchdog also restarts cloudflared when it keeps running
 but has had no connection to Cloudflare for 2 minutes in a row (it asks cloudflared's own status
-page on `127.0.0.1:20241`, set by `metrics_port`). On a network that cuts long connections, that
+page on 127.0.0.1, at the port cloudflared logs when it starts). On a network that cuts long connections, that
 brings Claude's calls back within about 2 minutes instead of leaving them failing with 530.
 
 **Made in the dashboard (no sign-in on the phone).** Use this if `cloudflared tunnel login`

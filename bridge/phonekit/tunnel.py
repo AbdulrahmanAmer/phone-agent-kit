@@ -25,6 +25,9 @@ PID, URL_FILE, LOG = BRIDGE / "tunnel.pid", BRIDGE / "public_url", BRIDGE / "tun
 TOKEN = BRIDGE / "tunnel.token"  # a dashboard-made tunnel's token: owner-only, never printed or logged
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 REGISTERED = "Registered tunnel connection"  # cloudflared logs this once Cloudflare can route to it
+# Where cloudflared serves its status page. It picks the first free port of 20241-20245 itself; a
+# fixed --metrics port would make it exit while a stopping cloudflared still holds that port.
+METRICS = re.compile(r"Starting metrics server on (\S+)/metrics")
 
 
 def running() -> int | None:
@@ -44,8 +47,10 @@ def running() -> int | None:
 def ready() -> int | None:
     """Live connections from this phone to Cloudflare, from cloudflared's own /ready page; None if it
     can't say. 0 means the process runs but Claude's calls can't get through."""
-    url = f"http://127.0.0.1:{settings()['server']['metrics_port']}/ready"
     try:
+        if not (m := METRICS.search(LOG.read_text(errors="replace"))):
+            return None
+        url = f"http://{m[1]}/ready"
         with urllib.request.urlopen(url, timeout=5) as r:
             body = r.read()
     except urllib.error.HTTPError as e:  # 503 when there are none: its body still has the count
@@ -66,8 +71,7 @@ def start(mode: str, wait: float = 30) -> str:
     stop()
     private_dir(BRIDGE)
     # HTTP/2 over TCP is steadier than QUIC on mobile networks, which drop QUIC's UDP packets.
-    base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"],
-            "--metrics", f"127.0.0.1:{cfg['metrics_port']}"]
+    base = ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", cfg["protocol"]]
     match mode:
         case "quick":
             cmd, env = [*base, "--url", f"http://127.0.0.1:{cfg['port']}"], {}
@@ -110,11 +114,18 @@ def _named_cmd(base: list[str], cfg: dict) -> tuple[list[str], dict[str, str]]:
     raise PhoneError("The named tunnel has no token or name. Run again: phone-bridge named phone.YOUR-DOMAIN --token")
 
 
-def stop() -> bool:
+def stop(grace: float = 5) -> bool:
+    """Stop cloudflared and wait until it's gone (forced after `grace` seconds): left to finish on its
+    own it keeps its connections and ports for up to 30 s, alongside the tunnel that replaces it."""
     pid = running()
-    if pid:
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)) if pid else ():
         with suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGTERM)
+            os.killpg(pid, sig)
+        deadline = time.monotonic() + wait
+        while running() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not running():
+            break
     PID.unlink(missing_ok=True)
     URL_FILE.unlink(missing_ok=True)
     return pid is not None

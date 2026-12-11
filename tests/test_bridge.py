@@ -177,7 +177,8 @@ case "$2" in
   route) [ -f "$FAKE_T/dns_taken" ] && { echo "An A, AAAA, or CNAME record with that host already exists" >&2; exit 1; }
          exit 0 ;;
 esac
-prev=; for a in "$@"; do [ "$prev" = --metrics ] && fake-ready "${a##*:}" & prev=$a; done
+[ -f "$FAKE_T/slow_stop" ] && trap 'sleep 2; exit 0' TERM  # cloudflared's grace period
+fake-ready &
 echo "INF |  https://quiet-fox-bright.trycloudflare.com  |" >&2
 [ -n "$FAKE_NO_REGISTER" ] || echo "INF Registered tunnel connection connIndex=0 location=mrs01 protocol=quic" >&2
 sleep 300
@@ -199,7 +200,9 @@ class Ready(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Ready).serve_forever()
+srv = http.server.HTTPServer(("127.0.0.1", 0), Ready)
+print(f"INF Starting metrics server on 127.0.0.1:{srv.server_port}/metrics", file=sys.stderr, flush=True)
+srv.serve_forever()
 """,
 }
 
@@ -956,7 +959,7 @@ class Tunnel(Base):
         url = tunnel.start("quick", wait=10)
         self.assertEqual(url, "https://quiet-fox-bright.trycloudflare.com")
         self.assertEqual(server.base_url(), url)
-        self.assertIn("cloudflared tunnel --no-autoupdate --protocol http2 --metrics 127.0.0.1:20241 --url http://127.0.0.1:8765", calls())
+        self.assertIn("cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8765", calls())
         self.assertTrue(tunnel.stop())
         self.assertIsNone(tunnel.running())
 
@@ -1116,7 +1119,7 @@ class NamedTunnel(Base):
         self.assertEqual(server.base_url(), "https://phone.example.com")
         tunnel.start("named")
         try:
-            self.assertIn("--protocol http2 --metrics 127.0.0.1:20241 run --url http://127.0.0.1:8765 phone-kit", calls())
+            self.assertIn("--protocol http2 run --url http://127.0.0.1:8765 phone-kit", calls())
         finally:
             tunnel.stop()
         self.assertEqual(self.named("off")[0], 0)
@@ -1161,7 +1164,7 @@ class TokenTunnel(Base):
         self.assertEqual(server.base_url(), "https://phone.example.com")
         tunnel.start("named")
         try:
-            self.assertIn("--protocol http2 --metrics 127.0.0.1:20241 run [token in env", calls())
+            self.assertIn("--protocol http2 run [token in env", calls())
             for seen in (out, err, calls(), tunnel.LOG.read_text(), config.CONFIG_FILE.read_text()):
                 self.assertNotIn(self.SECRET[:20], seen)
         finally:
@@ -1175,6 +1178,20 @@ class TokenTunnel(Base):
         self.assertNotIn("eyJnot", err)
         self.assertFalse(tunnel.TOKEN.exists())
         self.assertEqual(config.settings()["server"]["tunnel"], "quick")
+
+    def test_stop_waits_out_cloudflareds_grace_period(self) -> None:
+        """A stopping cloudflared lingers up to 30 s; the next one must not start beside it."""
+        (T / "slow_stop").write_text("")
+        try:
+            tunnel.start("quick")
+            pid = tunnel.running()
+            t0 = time.monotonic()
+            self.assertTrue(tunnel.stop())
+            self.assertGreater(time.monotonic() - t0, 1.5)
+            self.assertIsNone(tunnel.running())
+            self.assertFalse(Path(f"/proc/{pid}").exists(), "the old cloudflared is fully gone")
+        finally:
+            (T / "slow_stop").unlink()
 
     def test_a_restart_keeps_the_last_runs_log(self) -> None:
         tunnel.start("quick")

@@ -32,7 +32,6 @@ KINDS = ("read", "screen", "control", "job")
 DEFAULTS: dict[str, Any] = {
     "server": {
         "port": 8765, "mcp": False, "tunnel": "quick", "protocol": "http2", "tunnel_name": "", "public_url": "",
-        "metrics_port": 20241,
     },
     # Claude Code inside Ubuntu already asks you in Duet before each command.
     "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow"},
