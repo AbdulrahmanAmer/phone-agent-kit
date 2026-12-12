@@ -2,7 +2,8 @@
 # Levels: allow (just do it), ask (OK on the phone first), deny (hidden and refused).
 # Kinds: read = reports and logs, screen = screenshots and reading the screen,
 #        control = taps, typing, apps, Do Not Disturb, brightness,
-#        job = background commands and terminals in the sandbox.
+#        job = background commands and terminals in the sandbox,
+#        test = testing apps you build: install an APK, its log, frame times, screen recording.
 
 [server]
 port = 8765            # on 127.0.0.1 only; the tunnel is the way in from outside
@@ -22,6 +23,7 @@ read = "allow"
 screen = "allow"
 control = "allow"
 job = "allow"
+test = "allow"
 
 # Claude through the custom connector.
 [mcp]
@@ -29,6 +31,7 @@ read = "allow"
 screen = "ask"
 control = "ask"
 job = "ask"
+test = "deny"
 
 [privacy]
 # Screenshots, reading the screen, taps and typing are refused while one of these apps is

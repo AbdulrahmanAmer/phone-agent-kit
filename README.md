@@ -3,7 +3,8 @@
 Turn an Android phone into a Claude Code computer with no PC. You get two things:
 
 1. **"Hey Claude" wake word.** The phone listens offline and opens Claude Duet when you
-   say the phrase. You then tap the voice button once (see [the honest limit](#the-honest-limit)).
+   say the phrase. When Claude Duet is your default digital assistant, its voice starts by itself
+   (see [the honest limit](#the-honest-limit)).
 2. **Claude Code on the phone (phase 0).** Claude Code runs inside Ubuntu in Termux and
    connects with `claude remote-control`, so the phone shows up as a computer in Claude
    Duet and in claude.ai. Claude works in a sandbox folder that is a git repo.
@@ -11,7 +12,9 @@ Turn an Android phone into a Claude Code computer with no PC. You get two things
    storage, apps and screen, tap and type, set Do Not Disturb, open a WhatsApp chat without
    sending, and run long jobs that notify you when they finish. Changes can ask you on the
    phone first, and every action is logged. Use it from Claude Code on the phone, or add the
-   phone to Claude as a **custom connector** with no Claude Code at all.
+   phone to Claude as a **custom connector** with no Claude Code at all. Claude Code can also
+   test the apps it builds on the phone itself: install the APK, drive it, read its log, check
+   frame times and record the screen.
    See [docs/BRIDGE.md](docs/BRIDGE.md) and [docs/CONNECTOR.md](docs/CONNECTOR.md).
 
 Written for a MediaTek Dimensity 8350 phone, but it should work
@@ -202,7 +205,7 @@ On a Linux machine:
   synthetic "Hey Claude" from two different voices was caught in 4 of 4 clips at the
   default settings; unrelated sentences, "Okay Claude" and "Hey Jarvis" never woke it;
   "Hey Claudia" did.
-- `tests/test_bridge.py` (also run by `run-tests.sh`): 107 tests of the bridge with fake
+- `tests/test_bridge.py` (also run by `run-tests.sh`): 116 tests of the bridge with fake
   adb, Termux:API, `am`, `pm`, proot-distro, tmux and cloudflared. They cover every report
   and control, refusing bad values before anything runs, blocked apps, masking in the log,
   the OK step (allow, deny, late OK, no replay, no use from the other channel), jobs and
@@ -231,7 +234,7 @@ microphone access through PulseAudio, Android's exact output for who records, th
 key starting Claude Duet's voice), battery
 drain, whether Claude Code runs under `--isolated`, finding adb's port by mDNS, the
 notification buttons, a restart with XOS's freezer kept off, long screen-off periods, the helper
-that reads app names, and a Termux terminal.
+that reads app names, a Termux terminal, and app testing (install, log, frames, recording).
 
 ## Sources
 

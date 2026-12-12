@@ -27,7 +27,7 @@ SANDBOX = "/root/phone"                       # inside Ubuntu
 SPOOL = "/root/.phone-bridge"                 # inside Ubuntu
 RC_SETTINGS = "/root/.phone-kit/rc-settings.json"
 LEVELS = ("allow", "ask", "deny")
-KINDS = ("read", "screen", "control", "job")
+KINDS = ("read", "screen", "control", "job", "test")
 PACKAGE = r"[A-Za-z]\w*(?:\.[A-Za-z]\w*)+"  # an Android package name, e.g. com.android.chrome
 
 DEFAULTS: dict[str, Any] = {
@@ -37,9 +37,10 @@ DEFAULTS: dict[str, Any] = {
         "termux_terminal": False,  # Claude may open terminals in Termux itself (phone-bridge termux-terminal on)
     },
     # Claude Code inside Ubuntu already asks you in Duet before each command.
-    "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow"},
+    "local": {"read": "allow", "screen": "allow", "control": "allow", "job": "allow", "test": "allow"},
     # Claude through the custom connector: OK on the phone before anything that changes it.
-    "mcp": {"read": "allow", "screen": "ask", "control": "ask", "job": "ask"},
+    # "test" is app testing (install an APK, its log, frame times, screen recording): Claude Code's, off here.
+    "mcp": {"read": "allow", "screen": "ask", "control": "ask", "job": "ask", "test": "deny"},
     "privacy": {
         "blocked_apps": [
             "*bank*", "*wallet*", "*pay*", "*money*", "*crypto*", "*authenticator*",

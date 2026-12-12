@@ -44,6 +44,8 @@ Claude through the connector ──MCP──────┘        │  rules, O
 | screen | `screenshot` (returns the picture), `screen-text` | allow | ask |
 | control | `tap`, `tap-text`, `swipe`, `type-text`, `key`, `open-app`, `open-chat`, `dnd`, `brightness` | allow | ask |
 | job | `job-start`, `job-stop`, `term-start`, `term-run`, `term-keys`, `term-stop` | allow | ask |
+| read | `test-check` (prints OK when app testing can reach adb) | allow | allow |
+| test | `apk-install` (an .apk under /root/phone), `logcat` (one app's log), `frames` (dumpsys gfxinfo), `record-start`, `record-stop` (video to screens/) | allow | deny |
 
 Every action answers with what it can show: **Done** when it checked the result (for example
 `open-app` sees the app in front), **Sent** when Android accepted it but nothing can confirm
@@ -95,6 +97,11 @@ then `phone-bridge stop && phone-bridge start`. `phone-bridge policy` shows what
 - **Blocked apps.** While a banking, wallet, payment, crypto, authenticator or password app
   is in front, screenshots, reading the screen, taps and typing are refused, and
   `open-app` refuses to open one. The list is in `config.toml` under `[privacy]`.
+- **App testing** is for Claude Code's own builds. Ubuntu can't reach adb, so it asks the bridge:
+  `apk-install` takes only an .apk inside `/root/phone` and reads its package first (a blocked
+  one is refused); `logcat` shows only that app's process; a screen recording stops and is thrown
+  away when a blocked app comes to the front. The connector doesn't get these unless you set
+  `[mcp] test` in `config.toml`.
 - `open-chat` opens a WhatsApp chat, optionally with a draft in the box. It never presses
   send; you do.
 

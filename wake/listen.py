@@ -189,6 +189,7 @@ def mic_chunks(rec_cmd: str, guard=None):
         finally:
             rec.terminate()
             rec.wait()
+            rec.stdout.close()
         if guard and guard.reason:
             continue  # we let go on purpose
         failures = failures + 1 if time.monotonic() - started < 30 else 0

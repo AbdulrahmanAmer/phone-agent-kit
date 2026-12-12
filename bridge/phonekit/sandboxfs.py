@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
@@ -64,6 +65,25 @@ def write(inside_dir: str, name: str, data: bytes | str, mode: int = 0o644) -> s
             os.unlink(tmp, dir_fd=fd)
             raise
     return f"{inside_dir.rstrip('/')}/{name}"
+
+
+def read(inside: str, limit: int) -> bytes:
+    """A plain file under Ubuntu, read without following links, up to limit bytes."""
+    folder, _, name = inside.rpartition("/")
+    if name in ("", ".", ".."):
+        raise SandboxError(f"bad file name {name!r}")
+    with open_dir(folder or "/", create=False) as fd:
+        try:
+            rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        except OSError as e:
+            raise SandboxError(f"{inside}: no such plain file") from e
+        with os.fdopen(rfd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise SandboxError(f"{inside} is not a plain file")
+            if st.st_size > limit:
+                raise SandboxError(f"{inside} is over {limit // 2**20} MB")
+            return f.read(limit)
 
 
 def append(inside_dir: str, name: str, line: str) -> None:

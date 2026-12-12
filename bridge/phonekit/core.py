@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from . import approvals, audit, system
+from . import approvals, audit, devtest, system  # noqa: F401 - devtest registers the app-testing actions
 from .actions import REGISTRY, Action, Param, Result, action, blocked
 from .config import ASK_OFF, Channel, level, settings
 from .system import PhoneError

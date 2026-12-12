@@ -1,7 +1,7 @@
 """Everything Claude can ask the phone to do. One list serves both Claude Code (the `phone`
 command in Ubuntu) and the MCP connector, so both get the same checks and the same log.
 
-Kinds decide the policy level (config.toml): read, screen, control, job.
+Kinds decide the policy level (config.toml): read, screen, control, job, test.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from . import appnames, approvals, audit, jobs, sandboxfs, system, terminal
 from .config import SANDBOX, settings
 from .system import Adb, PhoneError
 
-type Kind = Literal["read", "screen", "control", "job"]
+type Kind = Literal["read", "screen", "control", "job", "test"]
 
 
 @dataclass(frozen=True, slots=True)

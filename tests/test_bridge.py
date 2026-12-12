@@ -20,6 +20,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -117,10 +119,42 @@ def xos(cmd: str) -> int | None:
     return 0
 
 
+# App testing. Files: pid (the app's process), logcat, gfxinfo, install_fails; recording/rec_stop while
+# screenrecord runs.
+def testing(cmd: str) -> int | None:
+    if "getprop ro.product.model" in cmd:
+        print("Acme P1"); print("15")
+    elif cmd.startswith("pm install"):
+        if has("install_fails"):
+            print("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"); return 1
+        print("Success")
+    elif "pidof" in cmd:
+        has("pid") and print(read("pid"))
+    elif cmd.startswith("date"):
+        print(f"{{time.time():.3f}}")
+    elif cmd.startswith("logcat"):
+        print(read("logcat"))
+    elif cmd.startswith("dumpsys gfxinfo"):
+        print(read("gfxinfo"))
+    elif cmd.startswith("screenrecord"):
+        open(T + "/recording", "w").write("mp4")
+        for _ in range(100):
+            if has("rec_stop"):
+                break
+            time.sleep(0.1)
+    elif "pkill -INT screenrecord" in cmd:
+        open(T + "/rec_stop", "w").close()
+    else:
+        return None
+    return 0
+
+
 def shell(cmd: str) -> int:
     if "AppLabels" in cmd:  # the app-names helper: "package<TAB>name" lines from $FAKE_T/labels
         print(read("labels")); return 1 if has("labels_fail") else 0
     if (code := xos(cmd)) is not None:
+        return code
+    if (code := testing(cmd)) is not None:
         return code
     if cmd.startswith("dumpsys input"):  # the input dispatcher's windows, top first, from $FAKE_T/input
         print(read("input")); return 0
@@ -162,7 +196,10 @@ if a == ["shell", "-T"]:  # the persistent shell (no terminal)
         print(m[2] + str(code), flush=True)
     sys.exit()
 if a[:1] == ["push"]:
-    import shutil; shutil.copy(a[1], T + "/pushed_dex"); print("1 file pushed"); sys.exit()
+    import shutil; shutil.copy(a[1], T + ("/pushed_apk" if a[2].endswith(".apk") else "/pushed_dex"))
+    print("1 file pushed"); sys.exit()
+if a[:1] == ["pull"]:
+    import shutil; shutil.copy(T + "/recording", a[2]); print("1 file pulled"); sys.exit()
 cmd = " ".join(a[1:])
 if a[:1] == ["exec-out"] and "screencap" in cmd:
     sys.stdout.buffer.write(b"" if has("screencap_empty") else {PNG!r})
@@ -291,7 +328,9 @@ from phonekit import (
     audit,
     config,
     core,
+    devtest,
     jobs,
+    mcp,
     oauth,
     server,
     spool,
@@ -1647,6 +1686,118 @@ class AppNames(Base):
     def test_helper_is_the_one_built_from_source(self) -> None:
         self.assertEqual(hashlib.sha256(appnames.HELPER.read_bytes()).hexdigest(), appnames.HELPER_SHA256)
         self.assertEqual(appnames.HELPER.read_bytes()[:4], b"dex\n")
+
+
+def axml(package: str, *, utf8: bool = False) -> bytes:
+    """A compiled AndroidManifest.xml with <manifest package=...>, as aapt2 writes one."""
+    strings = ["android", "manifest", "package", package]
+    if utf8:
+        data = [bytes([len(x), len(x.encode())]) + x.encode() + b"\0" for x in strings]
+    else:
+        data = [struct.pack("<H", len(x)) + x.encode("utf-16-le") + b"\0\0" for x in strings]
+    offsets = [sum(map(len, data[:i])) for i in range(len(data))]
+    body = b"".join(data)
+    body += b"\0" * (-len(body) % 4)
+    start = 28 + 4 * len(strings)
+    pool = struct.pack("<HHIIIIII", 1, 28, start + len(body), len(strings), 0, 0x100 if utf8 else 0, start, 0)
+    pool += struct.pack(f"<{len(strings)}I", *offsets) + body
+    attr = struct.pack("<IIIHBBI", 0xFFFFFFFF, 2, 3, 8, 0, 3, 3)
+    elem = struct.pack("<HHIIIIIHHHHHH", 0x0102, 16, 36 + len(attr), 1, 0xFFFFFFFF, 0xFFFFFFFF, 1, 20, 20, 1, 0, 0, 0)
+    elem += attr
+    return struct.pack("<HHI", 3, 8, 8 + len(pool) + len(elem)) + pool + elem
+
+
+def apk(path: str, package: str) -> None:
+    dest = ROOTFS / path.lstrip("/")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w") as z:
+        z.writestr("AndroidManifest.xml", axml(package))
+        z.writestr("classes.dex", b"dex\n035\0")
+
+
+class AppTesting(Base):
+    """Claude Code testing its own builds on the phone: install, log, frames, screen recording."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for f in ("pid", "logcat", "gfxinfo", "install_fails", "recording", "rec_stop", "pushed_apk"):
+            (T / f).unlink(missing_ok=True)
+        for old in (ROOTFS / "root/phone/screens").glob("rec-*"):
+            old.unlink()
+
+    def test_the_check_says_ok(self) -> None:
+        ok = ("OK: adb reaches the phone (Acme P1, Android 15). "
+              "App testing: apk-install, logcat, frames, record-start, record-stop.")
+        self.assertEqual(spool.answer(["test-check"]), (0, ok))
+
+    def test_manifest_package_both_string_encodings(self) -> None:
+        self.assertEqual(devtest.manifest_package(axml("dev.phone.drift")), "dev.phone.drift")
+        self.assertEqual(devtest.manifest_package(axml("dev.phone.drift", utf8=True)), "dev.phone.drift")
+
+    def test_installs_a_sandbox_build(self) -> None:
+        apk("/root/phone/drift/out/Drift.apk", "dev.phone.drift")
+        r = core.call("local", "apk_install", {"path": "/root/phone/drift/out/Drift.apk"})
+        self.assertEqual(r.code, 0, r.text)
+        self.assertIn("installed dev.phone.drift", r.text)
+        self.assertIn("pm install -r -t /data/local/tmp/phone-kit/install.apk", calls())
+        self.assertTrue((T / "pushed_apk").exists())
+        (T / "install_fails").touch()
+        r = core.call("local", "apk_install", {"path": "/root/phone/drift/out/Drift.apk"})
+        self.assertIn("INSTALL_FAILED_UPDATE_INCOMPATIBLE", r.text)
+
+    def test_install_refuses_blocked_apps_other_folders_and_links(self) -> None:
+        apk("/root/phone/x/Bank.apk", "com.acme.bank")
+        self.assertIn("blocked list", core.call("local", "apk_install", {"path": "/root/phone/x/Bank.apk"}).text)
+        self.assertNotIn("pm install", calls())
+        self.assertEqual(core.call("local", "apk_install", {"path": "/root/other/Drift.apk"}).code, 1)
+        self.assertEqual(core.call("local", "apk_install", {"path": "/root/phone/../x.apk"}).code, 1)
+        (ROOTFS / "root/phone/link.apk").symlink_to(STATE / "bridge/config.toml")
+        self.assertIn("no such plain file", core.call("local", "apk_install", {"path": "/root/phone/link.apk"}).text)
+        (ROOTFS / "root/phone/bad.apk").write_text("not a zip")
+        self.assertIn("isn't an APK", core.call("local", "apk_install", {"path": "/root/phone/bad.apk"}).text)
+
+    def test_log_of_the_app_only(self) -> None:
+        r = core.call("local", "logcat", {"package": "dev.phone.drift"})
+        self.assertEqual((r.code, r.text), (1, "dev.phone.drift isn't running. Open it with: phone open-app dev.phone.drift"))
+        (T / "pid").write_text("4242")
+        (T / "logcat").write_text("12-11 23:59:00.1 I/Drift: state=menu\n12-11 23:59:01.2 I/Drift: state=playing score=0")
+        r = core.call("local", "logcat", {"package": "dev.phone.drift", "grep": "state=playing"})
+        self.assertEqual(r.text.splitlines()[0], "12-11 23:59:01.2 I/Drift: state=playing score=0")
+        self.assertIn("--pid=4242", calls())
+        r = core.call("local", "logcat", {"package": "dev.phone.drift", "grep": "game over", "wait": 1})
+        self.assertEqual(r.code, 4)
+        self.assertEqual(core.call("local", "logcat", {"package": "dev.phone.drift", "grep": "("}).code, 1)
+        self.assertIn("blocked list", core.call("local", "logcat", {"package": "com.mybank.app"}).text)
+
+    def test_frame_times(self) -> None:
+        (T / "gfxinfo").write_text("Stats since: 1234ns\nTotal frames rendered: 1800\n"
+                                   "Janky frames: 27 (1.50%)\n50th percentile: 6ms\n90th percentile: 9ms\n"
+                                   "95th percentile: 12ms\n99th percentile: 21ms\nNumber Missed Vsync: 3\n")
+        r = core.call("local", "frames", {"package": "dev.phone.drift", "reset": True})
+        self.assertEqual(r.text, "dev.phone.drift: frames 1800, janky 27 (1.50%), p50 6ms, p90 9ms, p95 12ms, "
+                                 "p99 21ms, missed vsync 3 (counters reset)")
+        self.assertIn("dumpsys gfxinfo dev.phone.drift reset", calls())
+
+    def test_recording_is_saved_in_the_sandbox(self) -> None:
+        self.assertIn("Recording the screen for up to 5 s", core.call("local", "record_start", {"seconds": 5}).text)
+        self.assertEqual(core.call("local", "record_start").code, 1)  # one at a time
+        r = core.call("local", "record_stop")
+        self.assertEqual(r.code, 0, r.text)
+        saved = re.search(r"to (/root/phone/screens/rec-\S+\.mp4)", r.text)[1]
+        self.assertEqual((ROOTFS / saved.lstrip("/")).read_text(), "mp4")
+        self.assertEqual(core.call("local", "record_stop").code, 1)
+
+    def test_recording_throws_away_a_blocked_app(self) -> None:
+        core.call("local", "record_start", {"seconds": 30})
+        front("com.mybank.app")
+        self.assertTrue(wait_until(lambda: (T / "rec_stop").exists()))
+        self.assertIn("thrown away", core.call("local", "record_stop").text)
+        self.assertFalse(list((ROOTFS / "root/phone/screens").glob("rec-*")))
+
+    def test_the_connector_doesnt_get_them(self) -> None:
+        names = {t["name"] for t in mcp.tool_list()}
+        self.assertTrue({"apk_install", "logcat", "frames", "record_start"}.isdisjoint(names))
+        self.assertIn("test_check", names)
 
 
 if __name__ == "__main__":
